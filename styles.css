@@ -1,14 +1,14 @@
 /* ============================================================
-   MUNDO PAS — Hoja de estilos única
+   ORDO — Hoja de estilos única
    Orden: variables globales → login → botones → layout
    (topbar / sidebar) → notificaciones → contenido por vista
    (inicio, pólizas, asegurados, siniestros, agenda, compañías,
    comisiones, perfil) → tablas y paginación → modales →
-   responsive
+   responsive → marca Ordo y Reportes (al final)
    ============================================================ */
 
 /* ==========================================
-   VARIABLES Y ESTILOS GENERALES - MUNDO PAS
+   VARIABLES Y ESTILOS GENERALES
    ========================================== */
 :root {
     --primary: #0f4c81;
@@ -3547,3 +3547,226 @@ html[data-theme="dark"] .distribucion-toggle { color: #8fbbef; }
 .pol-num-line { display: flex; align-items: center; gap: 0.35rem; white-space: nowrap; }
 .pol-num-line .pol-iconos { margin-top: 0; gap: 0.25rem; }
 .pol-num-line .numero-alerta-icon, .pol-num-line .siniestro-icon-btn { width: 1.4rem; height: 1.4rem; font-size: 0.7rem; }
+
+/* ============================================================
+   ORDO — Marca (logo y wordmark) + sección Reportes
+   ============================================================ */
+
+/* ---------- Marca: logotipo de texto ---------- */
+.ordo-wordmark {
+    font-family: "Outfit", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1;
+}
+
+.logo-area h1.ordo-wordmark {
+    font-size: 3.4rem;
+    color: #0b1f3a;
+    margin-bottom: 0.55rem;
+}
+
+.brand .ordo-wordmark {
+    font-size: 2rem;
+    color: #ffffff;
+    padding-bottom: 0.12rem;
+}
+
+html[data-theme="dark"] .logo-area h1.ordo-wordmark {
+    color: #e2e8f0;
+}
+
+/* ---------- Reportes ---------- */
+.rep-intro {
+    font-size: 0.84rem;
+    margin: -0.4rem 0 1.1rem;
+}
+
+.rep-group {
+    margin-bottom: 1.4rem;
+}
+
+.rep-group-title {
+    font-size: 0.74rem;
+    font-weight: 800;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin-bottom: 0.6rem;
+}
+
+.rep-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 0.9rem;
+}
+
+.rep-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    padding: 1rem 1.1rem;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.rep-card:hover {
+    border-color: #93c5fd;
+    box-shadow: var(--shadow-md);
+}
+
+.rep-card-head {
+    display: flex;
+    gap: 0.75rem;
+    align-items: flex-start;
+}
+
+.rep-card-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #e0f2fe;
+    color: #0369a1;
+    font-size: 0.95rem;
+}
+
+.rep-card-head h4 {
+    font-size: 0.95rem;
+    color: var(--text-main);
+    margin-bottom: 0.15rem;
+}
+
+.rep-card-head p {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+.rep-params {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem 0.7rem;
+}
+
+.rep-params label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    flex: 1 1 130px;
+    min-width: 0;
+}
+
+.rep-params select,
+.rep-params input[type="date"] {
+    width: 100%;
+    padding: 0.42rem 0.55rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    font-size: 0.82rem;
+    font-family: inherit;
+    background: #ffffff;
+    color: var(--text-main);
+}
+
+.rep-params select:focus,
+.rep-params input:focus {
+    outline: none;
+    border-color: var(--primary);
+}
+
+.rep-params label.rep-check {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.4rem;
+    flex-basis: 100%;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.rep-nota {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    font-style: italic;
+    margin-top: -0.3rem;
+}
+
+.rep-card-foot {
+    margin-top: auto;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.rep-count {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: #047857;
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+}
+
+.rep-count.is-empty {
+    color: var(--text-muted);
+    background: transparent;
+    border-color: var(--border-color);
+}
+
+@media (max-width: 720px) {
+    .rep-cards {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* ---------- Reportes: modo oscuro ---------- */
+html[data-theme="dark"] .rep-card:hover { border-color: #233851; }
+html[data-theme="dark"] .rep-card-icon { background: #14222c; color: #94d3f6; }
+html[data-theme="dark"] .rep-params select,
+html[data-theme="dark"] .rep-params input[type="date"] { background: #11161c; border-color: #263342; }
+html[data-theme="dark"] .rep-count { background: #12281d; color: #6ee7b7; border-color: #214e39; }
+html[data-theme="dark"] .rep-count.is-empty { background: transparent; color: var(--text-muted); border-color: var(--border-color); }
+
+/* ---------- Ventana de confirmación ---------- */
+.modal.modal-top { z-index: 120; }
+.confirm-body p { font-size: 0.88rem; margin-bottom: 0.55rem; }
+.confirm-list { margin: 0.2rem 0 0.7rem 1.2rem; font-size: 0.86rem; line-height: 1.55; }
+#modal-confirmar-titulo .fa-triangle-exclamation { color: var(--danger); }
+
+/* ---------- Siniestro cerrado: fecha de finalización ---------- */
+.cierre-siniestro-box {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    margin: 0.3rem 0 0.6rem;
+    padding: 0.55rem 0.8rem;
+    border-radius: 8px;
+    border: 1px solid #a7f3d0;
+    background: #ecfdf5;
+    color: #065f46;
+    font-size: 0.85rem;
+}
+.cierre-dias {
+    margin-left: auto;
+    background: #ffffff;
+    border: 1px solid #a7f3d0;
+    border-radius: 999px;
+    padding: 0.1rem 0.6rem;
+    font-size: 0.8rem;
+}
+html[data-theme="dark"] .cierre-siniestro-box { background: #12281d; border-color: #214e39; color: #a8f8e1; }
+html[data-theme="dark"] .cierre-dias { background: #11161c; border-color: #214e39; }
