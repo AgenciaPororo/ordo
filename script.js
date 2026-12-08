@@ -15,6 +15,7 @@
      7.  Siniestros
      7B. Inicio: recordatorios y pedidos a compañías
      7C. Perfil del PAS y Mi carpeta
+     7D. Comercial: venta cruzada (pestaña armada desde el script)
      8.  Helpers de formato y fechas (hoisted: usables en todo el archivo)
    Todos los datos se guardan en localStorage del navegador.
    ============================================================ */
@@ -733,6 +734,7 @@ function switchMainTab(tab) {
     document.getElementById("view-agenda").classList.toggle("hidden", tab !== "agenda");
     document.getElementById("view-perfil").classList.toggle("hidden", tab !== "perfil");
     document.getElementById("view-reportes").classList.toggle("hidden", tab !== "reportes");
+    document.getElementById("view-comercial")?.classList.toggle("hidden", tab !== "comercial");
 
     closeSidebarMobile();
 
@@ -759,6 +761,9 @@ function switchMainTab(tab) {
         renderPerfilView();
     } else if (tab === "reportes") {
         renderReportesView();
+    } else if (tab === "comercial") {
+        comercialCurrentPage = 1;
+        renderComercialView();
     } else {
         polizasCurrentPage = 1;
         renderPolizas();
@@ -786,6 +791,7 @@ function initApp() {
     renderPerfilView();
     syncSystemNotifications();
     renderInicioClosableNotices();
+    actualizarBadgeComercial();
 }
 
 function openModal(id) {
@@ -2026,17 +2032,17 @@ function renderCompaniasWorkspaceBase() {
                 </span>
             </div>
             <div class="actions-cell">
-                ${webHref ? `<a href="${escapeAttr(webHref)}" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-xs" style="text-decoration:none;" title="Web principal de la compañía">
-                    <i class="fa-solid fa-globe"></i> Web
+                ${webHref ? `<a href="${escapeAttr(webHref)}" target="_blank" rel="noopener noreferrer" class="btn-secondary btn-xs" style="text-decoration:none;" title="Web principal de la compañía" aria-label="Web principal de la compañía">
+                    <i class="fa-solid fa-globe"></i>
                 </a>` : ""}
-                <button type="button" class="btn-secondary btn-xs" onclick="openComisionesForCompany('${escapeAttr(activeComp)}')">
-                    <i class="fa-solid fa-coins"></i> Comisiones
+                <button type="button" class="btn-secondary btn-xs" onclick="openComisionesForCompany('${escapeAttr(activeComp)}')" title="Comisiones de la compañía" aria-label="Comisiones de la compañía">
+                    <i class="fa-solid fa-coins"></i>
                 </button>
-                <button type="button" class="btn-outline-dark btn-xs" onclick="selectCompanyFilter('${escapeAttr(activeComp)}'); switchMainTab('polizas');">
-                    <i class="fa-solid fa-filter"></i> Ver pólizas
+                <button type="button" class="btn-outline-dark btn-xs" onclick="selectCompanyFilter('${escapeAttr(activeComp)}'); switchMainTab('polizas');" title="Ver pólizas vigentes de la compañía" aria-label="Ver pólizas vigentes de la compañía">
+                    <i class="fa-solid fa-filter"></i>
                 </button>
-                <button type="button" class="btn-outline-xs" style="color:#ef4444; border-color:#fecaca;" onclick="eliminarCompania('${escapeAttr(activeComp)}')">
-                    <i class="fa-solid fa-trash"></i> Eliminar
+                <button type="button" class="btn-outline-xs" style="color:#ef4444; border-color:#fecaca;" onclick="eliminarCompania('${escapeAttr(activeComp)}')" title="Eliminar compañía" aria-label="Eliminar compañía">
+                    <i class="fa-solid fa-trash"></i>
                 </button>
             </div>
         </div>
@@ -4476,6 +4482,139 @@ function isCobranzaVenceHoy(p) {
     return getDaysUntilDate(effDate) === 0;
 }
 
+// ---------- Aviso de cobranza por WhatsApp ----------
+// El ícono aparece en pólizas en efectivo (vigentes, con aviso activo) cuyo Cobro/Vto
+// cae dentro de los próximos PROXIMAS_DIAS días, vence hoy o ya venció sin pago informado.
+function debeMostrarWhatsAppCobranza(p) {
+    if (getPolizaVigenciaStatus(p) !== "VIGENTE") return false;
+    if (!isPolizaEfectivo(p) || p.avisoCobranzaActivo === false) return false;
+    if (isCobranzaEfectivoImpaga(p)) return true;
+    const d = getDaysUntilDate(getEffectiveCobranzaDate(p));
+    return d !== null && d >= 0 && d <= PROXIMAS_DIAS;
+}
+
+// Teléfono argentino → formato internacional de WhatsApp (549 + área + número, sin 0 ni 15).
+// Acepta "3464 15 123456", "0341-155551234", "+54 9 11 2345-6789", etc.
+// Devuelve "" si no se puede armar un número completo (por ejemplo, si falta el código de área).
+function normalizarTelefonoWhatsApp(raw) {
+    const txt = String(raw || "").trim();
+    let d = txt.replace(/\D/g, "");
+    if (!d) return "";
+    if (d.startsWith("00")) d = d.slice(2);
+    if (d.startsWith("54")) {
+        d = d.slice(2);
+        if (d.startsWith("9")) d = d.slice(1);
+    } else if (txt.startsWith("+")) {
+        return d.length >= 8 ? d : ""; // número de otro país, ya con su prefijo
+    }
+    d = d.replace(/^0/, "");
+    if (d.length === 12) {
+        // Área de 2, 3 o 4 dígitos seguida del "15" del celular
+        for (const n of [2, 3, 4]) {
+            if (d.substr(n, 2) === "15") { d = d.slice(0, n) + d.slice(n + 2); break; }
+        }
+    }
+    return d.length === 10 ? `549${d}` : "";
+}
+
+function primerNombreParaSaludo(p, cli) {
+    if (cli && cli.tipoCliente === "EMPRESA") return "";
+    let nombre = (cli && cli.primerNombre) || "";
+    if (!nombre) {
+        const full = String((cli && cli.nombre) || p.clienteNombre || "");
+        nombre = full.includes(",") ? full.split(",")[1] : "";
+    }
+    nombre = nombre.trim().split(/\s+/)[0] || "";
+    return nombre ? nombre.charAt(0).toUpperCase() + nombre.slice(1).toLowerCase() : "";
+}
+
+function armarMensajeCobranzaWhatsApp(p, cli) {
+    const nombre = primerNombreParaSaludo(p, cli);
+    const fecha = getEffectiveCobranzaDate(p);
+    const d = getDaysUntilDate(fecha);
+    const b = p.bien || {};
+    const ramo = p.ramo || b.tipo || "";
+    const bien = isVehiculoRamo(ramo)
+        ? [b.marca, b.modelo, b.patente ? `patente ${b.patente}` : ""].filter(Boolean).join(" ")
+        : "";
+    const seguro = `tu seguro${ramo ? ` de ${ramo.toLowerCase()}` : ""}${bien ? ` ${bien}` : ""}`;
+    let cuando;
+    if (d === 0) cuando = `hoy vence la cuota de ${seguro}`;
+    else if (d !== null && d < 0) cuando = `el ${formatDate(fecha)} venció la cuota de ${seguro} y todavía no tengo registrado el pago`;
+    else cuando = `el ${formatDate(fecha)} vence la cuota de ${seguro}`;
+    return `Hola${nombre ? ` ${nombre}` : ""}! Te recuerdo que ${cuando} ` +
+        `(póliza N° ${p.numero} de ${p.compania}). Avisame cuándo te queda cómodo abonarla. ¡Gracias!`;
+}
+
+function renderWhatsAppCobranzaHtml(p, cli) {
+    if (!debeMostrarWhatsAppCobranza(p)) return "";
+    const telRaw = (cli && cli.telefono) || p.clienteTelefono || "";
+    const tel = normalizarTelefonoWhatsApp(telRaw);
+    if (!tel) {
+        const motivo = telRaw
+            ? `El teléfono "${telRaw}" está incompleto (falta el código de área). Tocá para corregirlo.`
+            : "El asegurado no tiene teléfono cargado. Tocá para agregarlo.";
+        const onclick = p.clienteId ? ` onclick="openClienteModal('${escapeAttr(p.clienteId)}')"` : "";
+        return `<button type="button" class="btn-whatsapp is-disabled btn-mini-action"${onclick} title="${escapeAttr(motivo)}" aria-label="${escapeAttr(motivo)}">
+            <i class="fa-brands fa-whatsapp"></i>
+        </button>`;
+    }
+    const url = `https://web.whatsapp.com/send?phone=${tel}&text=${encodeURIComponent(armarMensajeCobranzaWhatsApp(p, cli))}`;
+    const tip = `Avisarle por WhatsApp a ${p.clienteNombre || "el asegurado"} (${telRaw})`;
+    return `<a class="btn-whatsapp btn-mini-action" href="${escapeAttr(url)}" target="ordo-whatsapp" rel="noopener" title="${escapeAttr(tip)}" aria-label="${escapeAttr(tip)}">
+        <i class="fa-brands fa-whatsapp"></i>
+    </a>`;
+}
+
+// Estilos del botón de WhatsApp (se cargan desde acá para no tener que tocar styles.css;
+// si en algún momento se prefiere, este bloque se puede pasar tal cual a styles.css).
+(function agregarEstilosWhatsAppCobranza() {
+    if (document.getElementById("estilos-whatsapp-cobranza")) return;
+    const st = document.createElement("style");
+    st.id = "estilos-whatsapp-cobranza";
+    st.textContent = `
+/* ---------- Aviso de cobranza por WhatsApp (pólizas en efectivo por vencer) ---------- */
+.cobranza-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin-top: 0.3rem;
+}
+.btn-whatsapp {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.6rem;
+    background: transparent;
+    color: #128c4a;
+    border: 1.5px solid #25d366;
+    border-radius: 5px;
+    font-size: 0.85rem;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s;
+}
+.btn-whatsapp:hover {
+    background: #25d366;
+    color: #ffffff;
+}
+.btn-whatsapp.is-disabled {
+    color: #94a3b8;
+    border-color: #cbd5e1;
+    border-style: dashed;
+}
+.btn-whatsapp.is-disabled:hover {
+    background: #f1f5f9;
+    color: #64748b;
+}
+html[data-theme="dark"] .btn-whatsapp { color: #4ade80; border-color: #16a34a; }
+html[data-theme="dark"] .btn-whatsapp:hover { background: #16a34a; color: #ffffff; }
+html[data-theme="dark"] .btn-whatsapp.is-disabled { color: #64748b; border-color: #334155; }
+html[data-theme="dark"] .btn-whatsapp.is-disabled:hover { background: #131c26; color: #94a3b8; }
+`;
+    document.head.appendChild(st);
+})();
+
 let distribucionCompaniasExpandida = false;
 const DISTRIBUCION_VISIBLES = 3;
 
@@ -4693,6 +4832,7 @@ function renderPolizas() {
                ${p.avisoCobranzaActivo !== false ? `
                    <div class="cobranza-actions-row">
                        ${renderPagoButtonHtml(p)}
+                       ${renderWhatsAppCobranzaHtml(p, cliObj)}
                    </div>
                ` : ""}`
             : `<span>${escapeHtml(p.pago)}</span>`;
@@ -8067,6 +8207,643 @@ function eliminarArchivoMiCarpeta(id) {
 }
 
 // ==========================================
+// 7D. COMERCIAL: VENTA CRUZADA
+// Lista de asegurados a los que se les puede ofrecer otro riesgo.
+// Cada fila = un asegurado + un riesgo a ofrecer, con su estado
+// (por ofrecer, ofrecido, cotizado, tomado, rechazado, sin respuesta) y un comentario.
+// Se guarda en localStorage ("mp_comercial"). El reporte está en Reportes › Comercial.
+// La pestaña, la vista y su ventana se arman desde acá (no están en index.html).
+// ==========================================
+const COMERCIAL_ESTADOS = {
+    POR_OFRECER:   { label: "Por ofrecer",   cls: "com-st-pendiente" },
+    OFRECIDO:      { label: "Ofrecido",      cls: "com-st-ofrecido" },
+    COTIZADO:      { label: "Cotizado",      cls: "com-st-cotizado" },
+    TOMADO:        { label: "Tomado",        cls: "com-st-tomado" },
+    RECHAZADO:     { label: "Rechazado",     cls: "com-st-rechazado" },
+    SIN_RESPUESTA: { label: "Sin respuesta", cls: "com-st-sinresp" }
+};
+const COMERCIAL_CERRADOS = ["TOMADO", "RECHAZADO", "SIN_RESPUESTA"];
+
+// Riesgos que se sugieren según lo que el asegurado ya tiene emitido
+const COMERCIAL_SUGERENCIAS = [
+    { si: ["Automotor", "Motovehículo", "Flota"], ofrecer: ["Combinado familiar", "Accidentes personales", "Seguro de vida"] },
+    { si: ["Combinado familiar"], ofrecer: ["Automotor", "Accidentes personales", "Seguro de vida"] },
+    { si: ["Integral de comercio"], ofrecer: ["ART", "Responsabilidad Civil", "Accidentes personales", "Seguro técnico"] },
+    { si: ["ART"], ofrecer: ["Integral de comercio", "Responsabilidad Civil", "Vida Obligatorio"] }
+];
+const COMERCIAL_SUGERENCIAS_DEFAULT = ["Combinado familiar", "Accidentes personales", "Seguro de vida"];
+
+let comercialCurrentPage = 1;
+let comercialFiltroEstado = "TODOS";
+let comercialAddClienteId = "";
+
+const DBComercial = {
+    getAll() {
+        try {
+            const list = JSON.parse(localStorage.getItem("mp_comercial")) || [];
+            return list.filter(o => o && typeof o === "object" && o.id).map(o => ({
+                ...o,
+                estado: COMERCIAL_ESTADOS[o.estado] ? o.estado : "POR_OFRECER",
+                historial: Array.isArray(o.historial) ? o.historial : []
+            }));
+        } catch {
+            return [];
+        }
+    },
+    saveAll(list) {
+        localStorage.setItem("mp_comercial", JSON.stringify(list));
+    }
+};
+
+// ---------- Montaje de la pestaña, la vista y la ventana ----------
+(function montarSeccionComercial() {
+    const navClientes = document.querySelector('.nav-tab[data-tab="clientes"]');
+    if (navClientes && !document.querySelector('.nav-tab[data-tab="comercial"]')) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nav-tab";
+        btn.dataset.tab = "comercial";
+        btn.setAttribute("onclick", "switchMainTab('comercial')");
+        btn.innerHTML = `<i class="fa-solid fa-handshake"></i> <span>Comercial</span>
+            <span id="comercial-pendientes-badge" class="nav-badge hidden">0</span>`;
+        navClientes.insertAdjacentElement("afterend", btn);
+    }
+
+    const main = document.querySelector(".main-content");
+    if (main && !document.getElementById("view-comercial")) {
+        const view = document.createElement("div");
+        view.id = "view-comercial";
+        view.className = "hidden";
+        view.innerHTML = `
+            <div class="actions-header">
+                <h2>Comercial · Venta cruzada</h2>
+                <div class="action-buttons">
+                    <button type="button" class="btn-primary btn-sm btn-icon-only" onclick="openComercialAddModal()" title="Agregar asegurado a la lista" aria-label="Agregar asegurado a la lista"><i class="fa-solid fa-user-plus"></i></button>
+                    <button type="button" class="btn-excel btn-sm btn-icon-only" onclick="descargarReporte('venta-cruzada')" title="Descargar reporte de venta cruzada (Excel)" aria-label="Descargar reporte de venta cruzada (Excel)"><i class="fa-solid fa-file-arrow-down"></i></button>
+                </div>
+            </div>
+
+            <div id="comercial-resumen" class="com-resumen"></div>
+
+            <div class="filters-bar">
+                <div class="search-box">
+                    <i class="fa-solid fa-magnifying-glass"></i>
+                    <input type="text" id="search-comercial" placeholder="Buscar asegurado de tu cartera (nombre o DNI), riesgo o comentario..." oninput="comercialCurrentPage = 1; renderComercialView();">
+                </div>
+                <div class="quick-filters" id="comercial-estado-chips"></div>
+                <div class="sort-control">
+                    <label for="filter-comercial-riesgo"><i class="fa-solid fa-shield-halved"></i> Riesgo:</label>
+                    <select id="filter-comercial-riesgo" onchange="comercialCurrentPage = 1; renderComercialView();">
+                        <option value="TODOS">Todos</option>
+                    </select>
+                </div>
+                <div class="sort-control">
+                    <label for="page-size-comercial"><i class="fa-solid fa-table-list"></i> Por página:</label>
+                    <select id="page-size-comercial" onchange="comercialCurrentPage = 1; renderComercialView();">
+                        <option value="10">10</option>
+                        <option value="50" selected>50</option>
+                        <option value="100">100</option>
+                    </select>
+                </div>
+            </div>
+
+            <div id="comercial-cartera-matches" class="com-matches hidden"></div>
+
+            <div class="table-responsive">
+                <table class="policies-table com-table">
+                    <thead>
+                        <tr>
+                            <th>Asegurado</th>
+                            <th>Tiene emitido (ramo · compañía)</th>
+                            <th>Para ofrecer</th>
+                            <th>Estado</th>
+                            <th>Comentario</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody id="comercial-tbody"></tbody>
+                </table>
+            </div>
+            <div id="comercial-pagination-bar" class="pagination-bar"></div>`;
+        const reportes = document.getElementById("view-reportes");
+        if (reportes) reportes.insertAdjacentElement("afterend", view);
+        else main.appendChild(view);
+    }
+
+    if (!document.getElementById("modal-comercial-add")) {
+        const modal = document.createElement("div");
+        modal.id = "modal-comercial-add";
+        modal.className = "modal hidden";
+        modal.innerHTML = `
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h3><i class="fa-solid fa-handshake"></i> Agregar a venta cruzada</h3>
+                    <span class="close-btn" onclick="closeModal('modal-comercial-add')">×</span>
+                </div>
+                <form id="form-comercial-add">
+                    <div class="input-group">
+                        <label>Buscar asegurado por nombre o DNI/CUIT *</label>
+                        <input type="text" id="com-cliente-search" placeholder="Escriba nombre, apellido o DNI..." autocomplete="off" oninput="comercialClientePicker.filter()">
+                        <select id="com-cliente" size="4" class="client-picker-select hidden" onchange="comercialClientePicker.onSelect()"></select>
+                        <small id="com-cliente-hint" class="muted-text">Escriba nombre o DNI/CUIT para mostrar coincidencias.</small>
+                    </div>
+                    <div id="com-cliente-emitido" class="bien-box hidden"></div>
+                    <div class="input-group" style="margin-top:0.6rem;">
+                        <label>Riesgos para ofrecer *</label>
+                        <div id="com-riesgos-opciones" class="com-riesgos-grid">
+                            <p class="muted-text">Elegí primero un asegurado.</p>
+                        </div>
+                    </div>
+                    <div class="input-group">
+                        <label>Comentario (opcional)</label>
+                        <input type="text" id="com-comentario" placeholder="Ej: Tiene casa propia, preguntar por el hogar en la renovación">
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn-outline-dark btn-sm" onclick="closeModal('modal-comercial-add')">Cancelar</button>
+                        <button type="submit" class="btn-primary btn-sm"><i class="fa-solid fa-plus"></i> Agregar a la lista</button>
+                    </div>
+                </form>
+            </div>`;
+        document.body.appendChild(modal);
+        modal.querySelector("#form-comercial-add").addEventListener("submit", guardarComercialAdd);
+    }
+})();
+
+const comercialClientePicker = createClientePicker({
+    selectId: "com-cliente",
+    searchId: "com-cliente-search",
+    hintId: "com-cliente-hint",
+    onSelect: (id) => onSelectComercialCliente(id)
+});
+
+// ---------- Datos auxiliares ----------
+// Pólizas vigentes del asegurado agrupadas: [{ ramo, compania }]
+function getEmitidoCliente(clienteId, polizas) {
+    const vistos = new Set();
+    const out = [];
+    (polizas || DB.getPolizas()).forEach(p => {
+        if (p.clienteId !== clienteId || getPolizaVigenciaStatus(p) !== "VIGENTE") return;
+        const ramo = p.ramo || (p.bien && p.bien.tipo) || "Sin ramo";
+        const key = `${ramo}||${p.compania}`;
+        if (vistos.has(key)) return;
+        vistos.add(key);
+        out.push({ ramo, compania: p.compania || "" });
+    });
+    return out.sort((a, b) => a.ramo.localeCompare(b.ramo, "es"));
+}
+
+function getSugerenciasComercial(ramosTiene) {
+    const tiene = new Set(ramosTiene);
+    const sug = [];
+    COMERCIAL_SUGERENCIAS.forEach(regla => {
+        if (regla.si.some(r => tiene.has(r))) regla.ofrecer.forEach(r => { if (!sug.includes(r)) sug.push(r); });
+    });
+    if (!sug.length) COMERCIAL_SUGERENCIAS_DEFAULT.forEach(r => sug.push(r));
+    return sug.filter(r => !tiene.has(r));
+}
+
+function comercialEstadoBadge(estado) {
+    const st = COMERCIAL_ESTADOS[estado] || COMERCIAL_ESTADOS.POR_OFRECER;
+    return `<span class="com-estado ${st.cls}">${escapeHtml(st.label)}</span>`;
+}
+
+// Resumen para la vista y para el reporte
+function calcularResumenComercial(lista) {
+    const porEstado = {};
+    Object.keys(COMERCIAL_ESTADOS).forEach(k => { porEstado[k] = 0; });
+    lista.forEach(o => { porEstado[o.estado] = (porEstado[o.estado] || 0) + 1; });
+    const ofrecidos = lista.length - porEstado.POR_OFRECER;
+    const respondidos = porEstado.TOMADO + porEstado.RECHAZADO + porEstado.SIN_RESPUESTA;
+    const pct = (a, b) => b ? Math.round((a / b) * 1000) / 10 : 0;
+    return {
+        total: lista.length,
+        porEstado,
+        ofrecidos,
+        respondidos,
+        conversionOfrecidos: pct(porEstado.TOMADO, ofrecidos),
+        conversionRespondidos: pct(porEstado.TOMADO, respondidos)
+    };
+}
+
+function calcularResumenPorRiesgo(lista) {
+    const map = new Map();
+    lista.forEach(o => {
+        const r = map.get(o.riesgo) || { riesgo: o.riesgo, total: 0, ofrecidos: 0, tomados: 0, rechazados: 0, sinRespuesta: 0, abiertos: 0 };
+        r.total++;
+        if (o.estado !== "POR_OFRECER") r.ofrecidos++;
+        if (o.estado === "TOMADO") r.tomados++;
+        if (o.estado === "RECHAZADO") r.rechazados++;
+        if (o.estado === "SIN_RESPUESTA") r.sinRespuesta++;
+        if (["OFRECIDO", "COTIZADO"].includes(o.estado)) r.abiertos++;
+        map.set(o.riesgo, r);
+    });
+    return [...map.values()].sort((a, b) => b.total - a.total || a.riesgo.localeCompare(b.riesgo, "es"));
+}
+
+// Lista con los datos del asegurado ya resueltos (se descartan las de asegurados eliminados)
+function getComercialListaResuelta() {
+    const clientesById = new Map(DB.getClientes().map(c => [c.id, c]));
+    const polizas = DB.getPolizas();
+    return DBComercial.getAll()
+        .filter(o => clientesById.has(o.clienteId))
+        .map(o => {
+            const cli = clientesById.get(o.clienteId);
+            const emitido = getEmitidoCliente(o.clienteId, polizas);
+            return { ...o, cli, emitido, yaTieneRiesgo: emitido.some(e => e.ramo === o.riesgo) };
+        });
+}
+
+// ---------- Vista ----------
+function renderComercialView() {
+    const tbody = document.getElementById("comercial-tbody");
+    if (!tbody) return;
+    const todas = getComercialListaResuelta();
+
+    // Resumen ("¿sirve la venta cruzada?")
+    const res = calcularResumenComercial(todas);
+    const resumenEl = document.getElementById("comercial-resumen");
+    if (resumenEl) {
+        const porRiesgo = calcularResumenPorRiesgo(todas).slice(0, 6);
+        resumenEl.innerHTML = `
+            <div class="stats-row com-stats">
+                <div class="stat-box"><div class="stat-num">${res.total}</div><div class="stat-label">En la lista</div></div>
+                <div class="stat-box"><div class="stat-num">${res.ofrecidos}</div><div class="stat-label">Ofrecidos</div></div>
+                <div class="stat-box"><div class="stat-num">${res.porEstado.TOMADO}</div><div class="stat-label">Tomados</div></div>
+                <div class="stat-box stat-danger"><div class="stat-num">${res.porEstado.RECHAZADO}</div><div class="stat-label">Rechazados</div></div>
+                <div class="stat-box"><div class="stat-num">${res.conversionOfrecidos}%</div><div class="stat-label" title="Tomados sobre todo lo ofrecido">Conversión</div></div>
+            </div>
+            ${porRiesgo.length ? `
+            <div class="com-por-riesgo">
+                ${porRiesgo.map(r => {
+                    const conv = r.ofrecidos ? Math.round((r.tomados / r.ofrecidos) * 100) : 0;
+                    return `<div class="com-riesgo-item" title="${escapeAttr(`${r.ofrecidos} ofrecido(s), ${r.tomados} tomado(s), ${r.rechazados} rechazado(s)`)}">
+                        <span class="com-riesgo-nombre">${escapeHtml(r.riesgo)}</span>
+                        <span class="distribucion-track"><span class="distribucion-fill" style="width:${conv}%; background:#10b981;"></span></span>
+                        <span class="com-riesgo-num">${r.tomados}/${r.ofrecidos}</span>
+                    </div>`;
+                }).join("")}
+                <p class="muted-text" style="margin-top:0.2rem;">Tomados sobre ofrecidos, por riesgo.</p>
+            </div>` : ""}`;
+    }
+
+    // Chips de estado
+    const chips = document.getElementById("comercial-estado-chips");
+    if (chips) {
+        const opts = [["TODOS", "Todos", todas.length], ...Object.entries(COMERCIAL_ESTADOS).map(([k, v]) => [k, v.label, res.porEstado[k] || 0])];
+        chips.innerHTML = opts.map(([k, label, n]) =>
+            `<button type="button" class="chip-btn ${comercialFiltroEstado === k ? "active" : ""}" onclick="setComercialEstadoFilter('${k}')">${escapeHtml(label)} <span class="com-chip-n">${n}</span></button>`
+        ).join("");
+    }
+
+    // Filtro de riesgo
+    const selRiesgo = document.getElementById("filter-comercial-riesgo");
+    if (selRiesgo) {
+        const prev = selRiesgo.value || "TODOS";
+        const riesgos = [...new Set(todas.map(o => o.riesgo))].sort((a, b) => a.localeCompare(b, "es"));
+        selRiesgo.innerHTML = `<option value="TODOS">Todos</option>` + riesgos.map(r => `<option value="${escapeAttr(r)}">${escapeHtml(r)}</option>`).join("");
+        selRiesgo.value = riesgos.includes(prev) ? prev : "TODOS";
+    }
+
+    const q = normalizeSearchText(document.getElementById("search-comercial")?.value || "");
+    const riesgoSel = selRiesgo ? selRiesgo.value : "TODOS";
+    const filtradas = todas.filter(o => {
+        if (comercialFiltroEstado !== "TODOS" && o.estado !== comercialFiltroEstado) return false;
+        if (riesgoSel !== "TODOS" && o.riesgo !== riesgoSel) return false;
+        if (!q) return true;
+        const texto = normalizeSearchText([o.cli.nombre, o.cli.dni, o.riesgo, o.comentario, ...o.emitido.map(e => `${e.ramo} ${e.compania}`)].join(" "));
+        return texto.includes(q);
+    }).sort((a, b) => {
+        // Abiertas primero (por ofrecer, ofrecido, cotizado), después por asegurado
+        const ca = COMERCIAL_CERRADOS.includes(a.estado) ? 1 : 0;
+        const cb = COMERCIAL_CERRADOS.includes(b.estado) ? 1 : 0;
+        return ca - cb || a.cli.nombre.localeCompare(b.cli.nombre, "es") || a.riesgo.localeCompare(b.riesgo, "es");
+    });
+
+    const pagination = paginateItems(filtradas, comercialCurrentPage, getPageSizeValue("page-size-comercial"));
+    comercialCurrentPage = pagination.currentPage;
+
+    if (!pagination.pageItems.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:2rem; color:#64748b;">
+            ${todas.length ? "No hay oportunidades con estos filtros." : `Todavía no agregaste asegurados. Tocá <i class="fa-solid fa-user-plus"></i> para empezar la lista de venta cruzada.`}
+        </td></tr>`;
+    } else {
+        tbody.innerHTML = pagination.pageItems.map(o => {
+            const emitidoHtml = o.emitido.length
+                ? o.emitido.map(e => `<div class="com-emitido-line"><strong>${escapeHtml(e.ramo)}</strong> · ${escapeHtml(e.compania)}</div>`).join("")
+                : `<span class="muted-text">Sin pólizas vigentes</span>`;
+            const fechas = [
+                o.fechaOfrecido ? `Ofrecido: ${formatDate(o.fechaOfrecido)}` : "",
+                o.fechaRespuesta ? `${COMERCIAL_ESTADOS[o.estado].label}: ${formatDate(o.fechaRespuesta)}` : ""
+            ].filter(Boolean).join(" · ");
+            const avisoYaTiene = o.yaTieneRiesgo && o.estado !== "TOMADO"
+                ? `<button type="button" class="com-ya-tiene" onclick="cambiarEstadoComercial('${o.id}', 'TOMADO')" title="Ya tiene una póliza vigente de este riesgo. Tocá para marcarlo como tomado.">
+                       <i class="fa-solid fa-circle-check"></i> Ya tiene ${escapeHtml(o.riesgo)} vigente
+                   </button>`
+                : "";
+            return `<tr>
+                <td>
+                    <strong>${escapeHtml(o.cli.nombre)}</strong>
+                    <div class="muted-text">DNI/CUIT: ${escapeHtml(o.cli.dni)}${o.cli.telefono ? ` • ${escapeHtml(o.cli.telefono)}` : ""}</div>
+                </td>
+                <td>${emitidoHtml}</td>
+                <td><strong>${escapeHtml(o.riesgo)}</strong>${avisoYaTiene}</td>
+                <td>
+                    <select class="com-estado-select ${COMERCIAL_ESTADOS[o.estado].cls}" onchange="cambiarEstadoComercial('${o.id}', this.value)" aria-label="Estado de la oferta">
+                        ${Object.entries(COMERCIAL_ESTADOS).map(([k, v]) => `<option value="${k}" ${k === o.estado ? "selected" : ""}>${escapeHtml(v.label)}</option>`).join("")}
+                    </select>
+                    ${fechas ? `<div class="muted-text" style="margin-top:0.2rem;">${fechas}</div>` : ""}
+                </td>
+                <td>
+                    <input type="text" class="com-comentario-input" value="${escapeAttr(o.comentario || "")}" placeholder="Agregar comentario..."
+                        onchange="guardarComentarioComercial('${o.id}', this.value)" onkeydown="if(event.key==='Enter'){this.blur();}">
+                </td>
+                <td>
+                    <button type="button" class="btn-danger btn-pol-action" onclick="eliminarOportunidadComercial('${o.id}')" title="Quitar de la lista" aria-label="Quitar de la lista"><i class="fa-solid fa-trash"></i></button>
+                </td>
+            </tr>`;
+        }).join("");
+    }
+    renderPaginationBar("comercial-pagination-bar", pagination, "setComercialPage");
+    renderComercialCarteraMatches(q, todas);
+    actualizarBadgeComercial(todas);
+}
+
+// Al buscar, también se muestran los asegurados de toda la cartera que coinciden,
+// para poder sumarlos a la lista sin abrir la ventana y buscarlos de nuevo.
+function renderComercialCarteraMatches(q, todas) {
+    const box = document.getElementById("comercial-cartera-matches");
+    if (!box) return;
+    if (!q || q.length < 2) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+    }
+    const qDig = q.replace(/\D/g, "");
+    const matches = DB.getClientes().filter(c =>
+        normalizeSearchText(c.nombre).includes(q) ||
+        normalizeSearchText(c.dni).includes(q) ||
+        (qDig.length >= 3 && String(c.dni).replace(/\D/g, "").includes(qDig))
+    ).sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+    if (!matches.length) {
+        box.innerHTML = `<div class="com-matches-title"><i class="fa-solid fa-users"></i> No hay asegurados en tu cartera que coincidan con la búsqueda.</div>`;
+        box.classList.remove("hidden");
+        return;
+    }
+    const enListaPorCliente = new Map();
+    todas.forEach(o => {
+        if (COMERCIAL_CERRADOS.includes(o.estado)) return;
+        enListaPorCliente.set(o.clienteId, (enListaPorCliente.get(o.clienteId) || 0) + 1);
+    });
+    const polizas = DB.getPolizas();
+    const MAX = 8;
+    box.innerHTML = `
+        <div class="com-matches-title"><i class="fa-solid fa-users"></i> Asegurados de tu cartera (${matches.length})</div>
+        ${matches.slice(0, MAX).map(c => {
+            const emitido = getEmitidoCliente(c.id, polizas);
+            const enLista = enListaPorCliente.get(c.id) || 0;
+            return `<div class="com-match-row">
+                <div class="com-match-info">
+                    <strong>${escapeHtml(c.nombre)}</strong>
+                    <span class="muted-text">DNI/CUIT: ${escapeHtml(c.dni)}</span>
+                    <span class="muted-text">${emitido.length ? emitido.map(e => `${escapeHtml(e.ramo)} · ${escapeHtml(e.compania)}`).join(" | ") : "Sin pólizas vigentes"}</span>
+                    ${enLista ? `<span class="com-match-tag">${enLista} oferta(s) abierta(s)</span>` : ""}
+                </div>
+                <button type="button" class="btn-primary btn-xs" onclick="openComercialAddModal('${escapeAttr(c.id)}')" title="Agregar riesgos para ofrecerle">
+                    <i class="fa-solid fa-plus"></i> Agregar
+                </button>
+            </div>`;
+        }).join("")}
+        ${matches.length > MAX ? `<p class="muted-text" style="margin-top:0.3rem;">…y ${matches.length - MAX} más. Escribí más letras o el DNI para achicar la búsqueda.</p>` : ""}`;
+    box.classList.remove("hidden");
+}
+
+function setComercialPage(page) {
+    comercialCurrentPage = page;
+    renderComercialView();
+}
+
+function setComercialEstadoFilter(estado) {
+    comercialFiltroEstado = estado;
+    comercialCurrentPage = 1;
+    renderComercialView();
+}
+
+// Cantidad de oportunidades "por ofrecer" en la barra lateral
+function actualizarBadgeComercial(lista) {
+    const badge = document.getElementById("comercial-pendientes-badge");
+    if (!badge) return;
+    const n = (lista || getComercialListaResuelta()).filter(o => o.estado === "POR_OFRECER").length;
+    badge.textContent = n;
+    badge.classList.toggle("hidden", n === 0);
+    badge.title = `${n} oportunidad(es) por ofrecer`;
+}
+
+// ---------- Cambios ----------
+function cambiarEstadoComercial(id, nuevoEstado) {
+    if (!COMERCIAL_ESTADOS[nuevoEstado]) return;
+    const list = DBComercial.getAll();
+    const o = list.find(x => x.id === id);
+    if (!o || o.estado === nuevoEstado) { renderComercialView(); return; }
+    const hoy = getTodayIsoLocal();
+    if (nuevoEstado === "POR_OFRECER") {
+        o.fechaOfrecido = "";
+        o.fechaRespuesta = "";
+    } else {
+        if (!o.fechaOfrecido) o.fechaOfrecido = hoy;
+        o.fechaRespuesta = COMERCIAL_CERRADOS.includes(nuevoEstado) ? hoy : "";
+    }
+    o.estado = nuevoEstado;
+    o.historial.unshift({ fecha: new Date().toISOString(), estado: nuevoEstado });
+    DBComercial.saveAll(list);
+    renderComercialView();
+}
+
+function guardarComentarioComercial(id, texto) {
+    const list = DBComercial.getAll();
+    const o = list.find(x => x.id === id);
+    if (!o) return;
+    o.comentario = String(texto || "").trim();
+    DBComercial.saveAll(list);
+}
+
+async function eliminarOportunidadComercial(id) {
+    const list = DBComercial.getAll();
+    const o = list.find(x => x.id === id);
+    if (!o) return;
+    const cli = DB.getClientes().find(c => c.id === o.clienteId);
+    const ok = confirm(`¿Quitar "${o.riesgo}" de ${cli ? cli.nombre : "este asegurado"} de la lista de venta cruzada?`);
+    if (!ok) return;
+    DBComercial.saveAll(list.filter(x => x.id !== id));
+    renderComercialView();
+}
+
+// ---------- Ventana "Agregar" ----------
+function openComercialAddModal(clienteId = "") {
+    comercialAddClienteId = "";
+    document.getElementById("form-comercial-add").reset();
+    document.getElementById("com-cliente-emitido").classList.add("hidden");
+    document.getElementById("com-riesgos-opciones").innerHTML = `<p class="muted-text">Elegí primero un asegurado.</p>`;
+    comercialClientePicker.populate(clienteId);
+    openModal("modal-comercial-add");
+    if (!clienteId) setTimeout(() => document.getElementById("com-cliente-search")?.focus(), 50);
+}
+
+function onSelectComercialCliente(clienteId) {
+    comercialAddClienteId = clienteId || "";
+    const boxEmitido = document.getElementById("com-cliente-emitido");
+    const opciones = document.getElementById("com-riesgos-opciones");
+    if (!clienteId) {
+        boxEmitido.classList.add("hidden");
+        opciones.innerHTML = `<p class="muted-text">Elegí primero un asegurado.</p>`;
+        return;
+    }
+    const emitido = getEmitidoCliente(clienteId);
+    boxEmitido.innerHTML = `<h4 style="margin-bottom:0.35rem;">Tiene emitido</h4>` + (emitido.length
+        ? emitido.map(e => `<div class="com-emitido-line"><strong>${escapeHtml(e.ramo)}</strong> · ${escapeHtml(e.compania)}</div>`).join("")
+        : `<span class="muted-text">No tiene pólizas vigentes cargadas.</span>`);
+    boxEmitido.classList.remove("hidden");
+
+    const ramosTiene = emitido.map(e => e.ramo);
+    const yaEnLista = new Set(DBComercial.getAll()
+        .filter(o => o.clienteId === clienteId && !COMERCIAL_CERRADOS.includes(o.estado))
+        .map(o => o.riesgo));
+    const sugeridos = getSugerenciasComercial(ramosTiene);
+    const disponibles = RAMOS_LISTA.filter(r => !ramosTiene.includes(r));
+    const ordenados = [...sugeridos.filter(r => disponibles.includes(r)), ...disponibles.filter(r => !sugeridos.includes(r))];
+    opciones.innerHTML = ordenados.map(r => {
+        const enLista = yaEnLista.has(r);
+        const esSug = sugeridos.includes(r);
+        return `<label class="com-riesgo-opt ${esSug ? "is-sugerido" : ""} ${enLista ? "is-disabled" : ""}" title="${enLista ? "Ya está en la lista para este asegurado" : ""}">
+            <input type="checkbox" value="${escapeAttr(r)}" ${enLista ? "disabled" : ""}>
+            <span>${escapeHtml(r)}</span>
+            ${enLista ? `<small>en lista</small>` : (esSug ? `<small>sugerido</small>` : "")}
+        </label>`;
+    }).join("") || `<p class="muted-text">Ya tiene todos los riesgos de la lista.</p>`;
+}
+
+function guardarComercialAdd(e) {
+    e.preventDefault();
+    if (!comercialAddClienteId) {
+        alert("Elegí un asegurado.");
+        return;
+    }
+    const riesgos = [...document.querySelectorAll("#com-riesgos-opciones input[type=checkbox]:checked")].map(i => i.value);
+    if (!riesgos.length) {
+        alert("Marcá al menos un riesgo para ofrecer.");
+        return;
+    }
+    const comentario = document.getElementById("com-comentario").value.trim();
+    const list = DBComercial.getAll();
+    const hoy = getTodayIsoLocal();
+    riesgos.forEach(riesgo => {
+        list.push({
+            id: nextUid("COM"),
+            clienteId: comercialAddClienteId,
+            riesgo,
+            estado: "POR_OFRECER",
+            comentario,
+            fechaAlta: hoy,
+            fechaOfrecido: "",
+            fechaRespuesta: "",
+            historial: [{ fecha: new Date().toISOString(), estado: "POR_OFRECER" }]
+        });
+    });
+    DBComercial.saveAll(list);
+    closeModal("modal-comercial-add");
+    comercialFiltroEstado = "TODOS";
+    comercialCurrentPage = 1;
+    renderComercialView();
+}
+
+// ---------- Botones solo con ícono (Comisiones y detalle de póliza) ----------
+// Esos botones están escritos en index.html con texto; acá se dejan solo con el ícono
+// (el texto queda como ayuda al pasar el cursor).
+(function dejarBotonesSoloIcono() {
+    const soloIcono = (btn, titulo) => {
+        if (!btn) return;
+        const icon = btn.querySelector("i");
+        if (!icon) return;
+        btn.innerHTML = "";
+        btn.appendChild(icon);
+        btn.title = titulo;
+        btn.setAttribute("aria-label", titulo);
+        btn.classList.add("btn-icon-only");
+    };
+    const accionesComisiones = document.querySelectorAll("#view-comisiones .actions-header .action-buttons button");
+    accionesComisiones.forEach(btn => {
+        const onclick = btn.getAttribute("onclick") || "";
+        if (onclick.includes("exportComisionesExcel")) soloIcono(btn, "Descargar Excel");
+        else if (onclick.includes("companias")) soloIcono(btn, "Ver CUITs de compañías");
+    });
+    const pieDetalle = document.querySelector("#modal-detalle .modal-footer");
+    if (pieDetalle) {
+        pieDetalle.querySelectorAll("button").forEach(btn => {
+            const onclick = btn.getAttribute("onclick") || "";
+            if (onclick.includes("imprimirVentana")) soloIcono(btn, "Imprimir / guardar PDF");
+        });
+    }
+    soloIcono(document.getElementById("btn-detalle-siniestro"), "Registrar siniestro");
+})();
+
+// ---------- Estilos de la sección (en vez de styles.css) ----------
+(function agregarEstilosComercial() {
+    if (document.getElementById("estilos-comercial")) return;
+    const st = document.createElement("style");
+    st.id = "estilos-comercial";
+    st.textContent = `
+.com-stats { grid-template-columns: repeat(5, 1fr); margin-top: 0; }
+.com-por-riesgo { background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--radius); padding: 0.75rem 1rem; margin-bottom: 0.9rem; display: flex; flex-direction: column; gap: 0.45rem; }
+.com-riesgo-item { display: grid; grid-template-columns: 170px 1fr 48px; align-items: center; gap: 0.75rem; font-size: 0.8rem; }
+.com-riesgo-nombre { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.com-riesgo-num { text-align: right; font-weight: 700; }
+.com-chip-n { opacity: 0.7; margin-left: 0.15rem; font-weight: 700; }
+.com-table td { vertical-align: middle; }
+.com-matches { background: var(--bg-card); border: 1px solid #bfdbfe; border-left: 4px solid var(--primary); border-radius: var(--radius); padding: 0.65rem 0.9rem; margin-bottom: 0.9rem; }
+.com-matches-title { font-size: 0.8rem; font-weight: 700; color: var(--primary-dark); margin-bottom: 0.4rem; }
+.com-match-row { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.4rem 0; border-top: 1px solid var(--border-color); }
+.com-match-row:first-of-type { border-top: none; }
+.com-match-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.7rem; font-size: 0.84rem; }
+.com-match-tag { font-size: 0.68rem; font-weight: 700; color: #1d4ed8; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 999px; padding: 0.05rem 0.45rem; }
+html[data-theme="dark"] .com-matches { border-color: #1d3a5c; border-left-color: var(--primary); }
+html[data-theme="dark"] .com-matches-title { color: #a9cdf5; }
+html[data-theme="dark"] .com-match-tag { color: #93c5fd; background: #11264a; border-color: #1d3a6b; }
+.com-emitido-line { font-size: 0.78rem; line-height: 1.35; }
+.com-emitido-line strong { font-weight: 600; }
+.com-estado-select { padding: 0.28rem 0.45rem; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 0.78rem; font-weight: 600; font-family: inherit; background: #fff; color: var(--text-main); cursor: pointer; }
+.com-comentario-input { width: 100%; min-width: 180px; padding: 0.32rem 0.5rem; border: 1px solid transparent; border-radius: 6px; font-size: 0.8rem; font-family: inherit; background: transparent; color: var(--text-main); }
+.com-comentario-input:hover { border-color: #cbd5e1; }
+.com-comentario-input:focus { outline: none; border-color: var(--primary); background: #fff; }
+.com-st-pendiente { color: #475569; }
+.com-st-ofrecido  { color: #1d4ed8; border-color: #93c5fd !important; background: #eff6ff !important; }
+.com-st-cotizado  { color: #7c3aed; border-color: #c4b5fd !important; background: #f5f3ff !important; }
+.com-st-tomado    { color: #047857; border-color: #6ee7b7 !important; background: #ecfdf5 !important; }
+.com-st-rechazado { color: #b91c1c; border-color: #fca5a5 !important; background: #fef2f2 !important; }
+.com-st-sinresp   { color: #92400e; border-color: #fcd34d !important; background: #fffbeb !important; }
+.com-ya-tiene { display: inline-flex; align-items: center; gap: 0.25rem; margin-top: 0.25rem; padding: 0.12rem 0.45rem; border-radius: 6px; border: 1px solid #6ee7b7; background: #ecfdf5; color: #047857; font-size: 0.7rem; font-weight: 600; }
+.com-ya-tiene:hover { background: #d1fae5; }
+.com-riesgos-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.35rem; }
+.com-riesgo-opt { display: flex; align-items: center; gap: 0.4rem; padding: 0.38rem 0.55rem; border: 1px solid var(--border-color); border-radius: 7px; font-size: 0.8rem; cursor: pointer; background: var(--bg-card); }
+.com-riesgo-opt input { width: auto; }
+.com-riesgo-opt small { margin-left: auto; font-size: 0.66rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; }
+.com-riesgo-opt.is-sugerido { border-color: #6ee7b7; background: #f0fdf4; }
+.com-riesgo-opt.is-sugerido small { color: #047857; }
+.com-riesgo-opt.is-disabled { opacity: 0.55; cursor: not-allowed; }
+@media (max-width: 720px) { .com-stats { grid-template-columns: repeat(2, 1fr); } .com-riesgos-grid { grid-template-columns: 1fr; } .com-riesgo-item { grid-template-columns: 110px 1fr 40px; } }
+html[data-theme="dark"] .com-estado-select { background: #11161c; border-color: #263342; }
+html[data-theme="dark"] .com-comentario-input:focus { background: #11161c; }
+html[data-theme="dark"] .com-st-ofrecido  { color: #93c5fd; background: #11264a !important; border-color: #1d3a6b !important; }
+html[data-theme="dark"] .com-st-cotizado  { color: #c4b5fd; background: #2a1f4d !important; border-color: #3f2f73 !important; }
+html[data-theme="dark"] .com-st-tomado    { color: #6ee7b7; background: #12281d !important; border-color: #214e39 !important; }
+html[data-theme="dark"] .com-st-rechazado { color: #fca5a5; background: #3b1518 !important; border-color: #5b2226 !important; }
+html[data-theme="dark"] .com-st-sinresp   { color: #fcd34d; background: #35300f !important; border-color: #5a4d14 !important; }
+html[data-theme="dark"] .com-ya-tiene { background: #12281d; color: #6ee7b7; border-color: #214e39; }
+html[data-theme="dark"] .com-riesgo-opt.is-sugerido { background: #12281d; border-color: #214e39; }
+html[data-theme="dark"] .com-riesgo-opt.is-sugerido small { color: #6ee7b7; }
+`;
+    document.head.appendChild(st);
+})();
+
+// ==========================================
 // 8. HELPERS DE FORMATO Y FECHAS
 // ==========================================
 // Cada compañía tiene su propio color (se asigna la primera vez que aparece y queda guardado en este navegador)
@@ -8725,9 +9502,70 @@ const REPORTES = [
             };
         }
     }
+    ,
+    {
+        id: "venta-cruzada",
+        grupo: "Comercial",
+        icon: "fa-handshake",
+        titulo: "Venta cruzada",
+        desc: "Resultado de lo ofrecido: conversión general y por riesgo, más el detalle de cada oferta con su estado y comentario.",
+        params: () => `
+            <label>Desde (fecha de alta) <input type="date" id="rep-vc-desde"></label>
+            <label>Hasta <input type="date" id="rep-vc-hasta"></label>`,
+        build() {
+            const desde = repVal("rep-vc-desde", "");
+            const hasta = repVal("rep-vc-hasta", "");
+            const lista = getComercialListaResuelta().filter(o =>
+                (!desde || (o.fechaAlta || "") >= desde) && (!hasta || (o.fechaAlta || "") <= hasta));
+            const res = calcularResumenComercial(lista);
+            const pct = (a, b) => b ? Math.round((a / b) * 1000) / 10 : 0;
+            const resumen = [
+                { "Indicador": "Oportunidades en la lista", "Valor": res.total },
+                ...Object.entries(COMERCIAL_ESTADOS).map(([k, v]) => ({ "Indicador": v.label, "Valor": res.porEstado[k] || 0 })),
+                { "Indicador": "Ofrecidos (todo lo que salió de \"Por ofrecer\")", "Valor": res.ofrecidos },
+                { "Indicador": "Conversión sobre ofrecidos (%)", "Valor": res.conversionOfrecidos },
+                { "Indicador": "Conversión sobre respondidos (%)", "Valor": res.conversionRespondidos }
+            ];
+            const porRiesgo = calcularResumenPorRiesgo(lista).map(r => ({
+                "Riesgo ofrecido": r.riesgo,
+                "En lista": r.total,
+                "Ofrecidos": r.ofrecidos,
+                "En curso (ofrecido/cotizado)": r.abiertos,
+                "Tomados": r.tomados,
+                "Rechazados": r.rechazados,
+                "Sin respuesta": r.sinRespuesta,
+                "Conversión (%)": pct(r.tomados, r.ofrecidos)
+            }));
+            const detalle = lista
+                .slice()
+                .sort((a, b) => a.cli.nombre.localeCompare(b.cli.nombre, "es") || a.riesgo.localeCompare(b.riesgo, "es"))
+                .map(o => ({
+                    "Asegurado": o.cli.nombre,
+                    "DNI/CUIT": o.cli.dni,
+                    "Teléfono": o.cli.telefono || "",
+                    "Tiene emitido (ramo · compañía)": o.emitido.map(e => `${e.ramo} · ${e.compania}`).join(" | "),
+                    "Riesgo ofrecido": o.riesgo,
+                    "Estado": COMERCIAL_ESTADOS[o.estado].label,
+                    "Agregado": o.fechaAlta ? formatDate(o.fechaAlta) : "",
+                    "Ofrecido": o.fechaOfrecido ? formatDate(o.fechaOfrecido) : "",
+                    "Respuesta": o.fechaRespuesta ? formatDate(o.fechaRespuesta) : "",
+                    "Comentario": o.comentario || ""
+                }));
+            return {
+                fileName: desde || hasta ? `Venta_cruzada_${desde || "inicio"}_a_${hasta || getTodayIsoLocal()}` : "Venta_cruzada",
+                count: lista.length,
+                countLabel: lista.length === 1 ? "oportunidad" : "oportunidades",
+                sheets: [
+                    { name: "Resumen", rows: lista.length ? resumen : [] },
+                    { name: "Por riesgo", rows: porRiesgo },
+                    { name: "Detalle", rows: detalle }
+                ]
+            };
+        }
+    }
 ];
 
-const REPORTES_GRUPOS = ["Cartera", "Asegurados", "Cobranzas", "Comisiones", "Siniestros"];
+const REPORTES_GRUPOS = ["Cartera", "Asegurados", "Cobranzas", "Comisiones", "Siniestros", "Comercial"];
 
 function downloadWorkbookSheets(sheets, fileNamePrefix) {
     if (typeof XLSX === "undefined") {
