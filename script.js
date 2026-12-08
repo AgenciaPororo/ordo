@@ -5,14 +5,16 @@
      2.  Utilidades (texto, fechas, IDs) y capa de datos (DB)
      3.  Navegación, modales, paginación y selectores
      3A. Exportación a Excel
-     3B. Sistema de notificaciones
+     3B. Sistema de notificaciones y registro de actividad
      3C. Compañías
      3D. Comisiones mensuales
      3E. Agenda
      4.  Gestión de asegurados (etiquetas, filtro y selector compartido)
      5.  Gestión de pólizas (cobranza efectivo, botón "Pagó" e historial)
+     5A. Premio mensual (historial de aumentos) y etiquetas de póliza
      6.  Carga masiva desde Excel
      7.  Siniestros
+     7A. Soporte Ordo (problemas, sugerencias y pedidos de plan)
      7B. Inicio: recordatorios y pedidos a compañías
      7C. Perfil del PAS y Mi carpeta
      7D. Comercial: venta cruzada (pestaña armada desde el script)
@@ -735,6 +737,7 @@ function switchMainTab(tab) {
     document.getElementById("view-perfil").classList.toggle("hidden", tab !== "perfil");
     document.getElementById("view-reportes").classList.toggle("hidden", tab !== "reportes");
     document.getElementById("view-comercial")?.classList.toggle("hidden", tab !== "comercial");
+    document.getElementById("view-soporte")?.classList.toggle("hidden", tab !== "soporte");
 
     closeSidebarMobile();
 
@@ -761,6 +764,8 @@ function switchMainTab(tab) {
         renderPerfilView();
     } else if (tab === "reportes") {
         renderReportesView();
+    } else if (tab === "soporte") {
+        renderSoporteView();
     } else if (tab === "comercial") {
         comercialCurrentPage = 1;
         renderComercialView();
@@ -930,6 +935,10 @@ function exportPolizasExcel() {
             "Fin Vigencia": formatDate(p.finVigencia),
             "Forma de Pago": p.pago || "",
             "Estado": getPolizaVigenciaStatus(p),
+            "Premio actual": (getPremioResumen(p) || {}).actual ? getPremioResumen(p).actual.monto : "",
+            "Premio desde": (getPremioResumen(p) || {}).actual ? formatDate(getPremioResumen(p).actual.fecha) : "",
+            "Aumento acumulado %": (getPremioResumen(p) || {}).totalPct != null ? Math.round(getPremioResumen(p).totalPct * 10) / 10 : "",
+            "Etiquetas": getEtiquetasPoliza(p).join(", "),
             "Nota": p.nota || ""
         };
     });
@@ -1041,7 +1050,9 @@ function exportComisionesExcel() {
 // ==========================================
 // 3B. SISTEMA DE NOTIFICACIONES
 // ==========================================
-function pushNotification({ eventKey, tipo, mensaje, fechaHora = null }) {
+const NOTIF_MAX_REGISTROS = 600;
+
+function pushNotification({ eventKey, tipo, mensaje, fechaHora = null, actividad = false, categoria = "" }) {
     const list = DB.getNotificaciones();
     if (eventKey && list.some(n => n.eventKey === eventKey)) {
         return;
@@ -1053,9 +1064,68 @@ function pushNotification({ eventKey, tipo, mensaje, fechaHora = null }) {
         tipo: tipo || "Aviso",
         mensaje,
         fechaHora: nowStr,
-        leida: false
+        actividad: !!actividad,
+        categoria: categoria || "",
+        // Lo que hace el propio usuario queda registrado, pero no suma al contador de avisos sin leer
+        leida: !!actividad
     });
-    DB.saveAllNotificaciones(list.slice(0, 300));
+    DB.saveAllNotificaciones(list.slice(0, NOTIF_MAX_REGISTROS));
+}
+
+// ---- Registro de actividad: todo lo que se carga, modifica o elimina queda en la campanita ----
+const ACTIVIDAD_CATEGORIAS = {
+    ASEGURADO: { label: "Asegurado", icon: "fa-user" },
+    POLIZA: { label: "Póliza", icon: "fa-file-shield" },
+    PREMIO: { label: "Premio", icon: "fa-money-bill-trend-up" },
+    SINIESTRO: { label: "Siniestro", icon: "fa-car-burst" },
+    IMPORTACION: { label: "Importación", icon: "fa-file-excel" },
+    COMPANIA: { label: "Compañía", icon: "fa-building" },
+    AGENDA: { label: "Agenda", icon: "fa-calendar-days" },
+    COMISION: { label: "Comisión", icon: "fa-coins" },
+    SOPORTE: { label: "Soporte", icon: "fa-headset" },
+    PERFIL: { label: "Perfil", icon: "fa-id-card" }
+};
+
+function registrarActividad(categoria, mensaje) {
+    const cat = ACTIVIDAD_CATEGORIAS[categoria] || { label: "Actividad" };
+    try {
+        pushNotification({
+            tipo: cat.label,
+            mensaje,
+            actividad: true,
+            categoria
+        });
+        renderNotificationBell();
+        const modalNotif = document.getElementById("modal-notificaciones");
+        if (modalNotif && !modalNotif.classList.contains("hidden")) renderAllNotificationsModal();
+    } catch (err) {
+        console.error("No se pudo registrar la actividad", err);
+    }
+}
+
+let notifFiltroActual = "TODAS"; // TODAS | AVISOS | ACTIVIDAD
+
+function setNotifFiltro(filtro) {
+    notifFiltroActual = filtro;
+    document.querySelectorAll("[data-notif-filtro]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.notifFiltro === filtro);
+    });
+    renderNotificationBell();
+    renderAllNotificationsModal();
+}
+
+function filtrarNotificaciones(list) {
+    if (notifFiltroActual === "AVISOS") return list.filter(n => !n.actividad);
+    if (notifFiltroActual === "ACTIVIDAD") return list.filter(n => n.actividad);
+    return list;
+}
+
+function notifIconHtml(n) {
+    if (n.actividad) {
+        const cat = ACTIVIDAD_CATEGORIAS[n.categoria];
+        return `<i class="fa-solid ${cat ? cat.icon : "fa-clock-rotate-left"}"></i>`;
+    }
+    return `<i class="fa-solid fa-bell"></i>`;
 }
 
 function formatNowDateTime() {
@@ -1337,13 +1407,14 @@ function renderNotificationBell() {
     }
 
     if (ddList) {
-        if (list.length === 0) {
-            ddList.innerHTML = `<div class="notif-dropdown-item"><span class="muted-text">No hay notificaciones registradas todavía.</span></div>`;
+        const visibles = filtrarNotificaciones(list);
+        if (visibles.length === 0) {
+            ddList.innerHTML = `<div class="notif-dropdown-item"><span class="muted-text">${notifFiltroActual === "ACTIVIDAD" ? "Todavía no hay actividad registrada." : "No hay notificaciones registradas todavía."}</span></div>`;
         } else {
-            ddList.innerHTML = list.slice(0, 8).map(n => `
-                <div class="notif-dropdown-item ${n.leida ? "" : "unread"}" onclick="markSingleNotifRead('${n.id}')">
+            ddList.innerHTML = visibles.slice(0, 12).map(n => `
+                <div class="notif-dropdown-item ${n.leida ? "" : "unread"} ${n.actividad ? "is-actividad" : ""}" onclick="markSingleNotifRead('${n.id}')">
                     <div style="display:flex; justify-content:space-between; gap:0.4rem;">
-                        <strong>${escapeHtml(n.tipo)}</strong>
+                        <strong><span class="notif-item-icon">${notifIconHtml(n)}</span> ${escapeHtml(n.tipo)}</strong>
                         <span class="muted-text" style="font-size:0.7rem;">${escapeHtml(n.fechaHora)}</span>
                     </div>
                     <div>${escapeHtml(n.mensaje)}</div>
@@ -1394,20 +1465,26 @@ function renderAllNotificationsModal() {
     const counter = document.getElementById("notif-total-counter");
     if (!tbody) return;
 
-    const list = DB.getNotificaciones();
-    if (counter) counter.textContent = `${list.length} notificación(es) registrada(s)`;
+    const all = DB.getNotificaciones();
+    const term = normalizeSearchText(document.getElementById("notif-search")?.value || "");
+    let list = filtrarNotificaciones(all);
+    if (term) list = list.filter(n => normalizeSearchText(`${n.tipo} ${n.mensaje} ${n.fechaHora}`).includes(term));
+    if (counter) {
+        const nAct = all.filter(n => n.actividad).length;
+        counter.textContent = `${list.length} de ${all.length} registro(s) · ${all.length - nAct} aviso(s) · ${nAct} de actividad`;
+    }
 
     if (list.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:1.5rem; color:#6b7280;">No hay notificaciones en el historial.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:1.5rem; color:#6b7280;">No hay registros para mostrar.</td></tr>`;
         return;
     }
 
     tbody.innerHTML = list.map(n => `
-        <tr style="${n.leida ? "" : "background:#eff6ff;"}">
+        <tr class="${n.leida ? "" : "notif-row-unread"}">
             <td><strong>${escapeHtml(n.fechaHora)}</strong></td>
-            <td><span class="badge badge-info">${escapeHtml(n.tipo)}</span></td>
+            <td><span class="badge ${n.actividad ? "badge-actividad" : "badge-info"}">${notifIconHtml(n)} ${escapeHtml(n.tipo)}</span></td>
             <td>${escapeHtml(n.mensaje)}</td>
-            <td>${n.leida ? `<span class="badge badge-rejected">Leída</span>` : `<span class="badge badge-warn">Nueva</span>`}</td>
+            <td>${n.actividad ? `<span class="badge badge-rejected">Registro</span>` : (n.leida ? `<span class="badge badge-rejected">Leída</span>` : `<span class="badge badge-warn">Nueva</span>`)}</td>
             <td>
                 ${n.leida
                     ? `<span class="muted-text">—</span>`
@@ -1628,6 +1705,7 @@ document.getElementById("form-nueva-compania").addEventListener("submit", (e) =>
         web: finalWeb,
         codigoPas
     });
+    registrarActividad("COMPANIA", `Se agregó la compañía ${nombre}.`);
 
     selectedCompaniaView = nombre;
     draftExtraLinksCompania = [];
@@ -1737,6 +1815,7 @@ async function eliminarCompania(nombre) {
     const updated = DB.getCompanias().filter(c => c !== nombre);
     DB.saveAllCompanias(updated);
     DB.removeCompaniaMeta(nombre);
+    registrarActividad("COMPANIA", `Se eliminó la compañía ${nombre}${tieneDatos ? " junto con sus pólizas, siniestros y comisiones" : ""}.`);
     if (compDirtyName === nombre) { compDirty = false; compDirtyName = null; }
     if (currentCompanyFilter === nombre) currentCompanyFilter = "TODAS";
     if (selectedCompaniaView === nombre) selectedCompaniaView = updated[0] || null;
@@ -2617,21 +2696,20 @@ function guardarFilaComision(comp, year, monthIdx, forceEnviada = null) {
     };
 
     DB.saveAllComisiones(allComs);
+    if (forceEnviada === null && String(prev.monto ?? "") !== String(montoVal) && montoVal !== "") {
+        registrarActividad("COMISION", `Se cargó ${formatMoneyARS(montoVal)} de comisión de ${comp} (${MESES_NOMBRE[monthIdx]} ${year}).`);
+    }
     renderComisionesView();
 }
 
 function marcarEnviadaComision(comp, year, monthIdx) {
     guardarFilaComision(comp, year, monthIdx, true);
-    pushNotification({
-        eventKey: `COM_ENV_${comp}_${year}_${monthIdx}_${Date.now()}`,
-        tipo: "Comisiones",
-        mensaje: `Marcó como "Enviada" la comisión de ${comp} (${MESES_NOMBRE[monthIdx]} ${year}).`
-    });
-    renderNotificationBell();
+    registrarActividad("COMISION", `Se marcó como "Enviada" la factura de comisión de ${comp} (${MESES_NOMBRE[monthIdx]} ${year}).`);
 }
 
 function cancelarEnvioComision(comp, year, monthIdx) {
     guardarFilaComision(comp, year, monthIdx, false);
+    registrarActividad("COMISION", `Se canceló el envío de la factura de comisión de ${comp} (${MESES_NOMBRE[monthIdx]} ${year}).`);
 }
 
 // --- Facturas adjuntas por período de comisión ---
@@ -2832,6 +2910,7 @@ document.getElementById("form-agenda-evento").addEventListener("submit", (e) => 
     };
 
     DB.upsertAgendaEvento(evObj);
+    registrarActividad("AGENDA", `${existingId ? "Se modificó" : "Se agendó"} el evento "${titulo}" para el ${formatDate(fecha)}${hora ? ` a las ${hora}` : ""}.`);
     agendaSelectedDate = fecha;
 
     const parts = fecha.split("-").map(Number);
@@ -2852,7 +2931,9 @@ document.getElementById("form-agenda-evento").addEventListener("submit", (e) => 
 
 function eliminarAgendaEvento(id) {
     if (!confirm("¿Desea eliminar este evento de la agenda?")) return;
+    const evBorrado = DB.getAgendaEventos().find(ev => ev.id === id);
     DB.deleteAgendaEvento(id);
+    if (evBorrado) registrarActividad("AGENDA", `Se eliminó el evento "${evBorrado.titulo}" del ${formatDate(evBorrado.fecha)}.`);
     renderAgendaView();
     syncSystemNotifications();
     renderInicioClosableNotices();
@@ -3332,7 +3413,11 @@ function eliminarClientesSeleccionados() {
         return;
     }
 
+    const nombresBorrados = DB.getClientes().filter(c => selectedClienteIds.has(c.id)).map(c => c.nombre);
     DB.deleteClientesByIds(Array.from(selectedClienteIds));
+    registrarActividad("ASEGURADO", count === 1
+        ? `Se eliminó el asegurado ${nombresBorrados[0] || ""} y sus pólizas.`
+        : `Se eliminaron ${count} asegurados y sus pólizas (${nombresBorrados.slice(0, 5).join("; ")}${nombresBorrados.length > 5 ? "…" : ""}).`);
     selectedClienteIds.clear();
     updateClientesSelectedCount();
     populateClientesSelect();
@@ -3566,6 +3651,9 @@ document.getElementById("form-cliente").addEventListener("submit", (e) => {
     };
 
     DB.upsertCliente(clienteObj);
+    registrarActividad("ASEGURADO", existingId
+        ? `Se modificaron los datos del asegurado ${clienteObj.nombre} (DNI/CUIT ${clienteObj.dni}).`
+        : `Se cargó el asegurado ${clienteObj.nombre} (DNI/CUIT ${clienteObj.dni}).`);
 
     const allPolizas = DB.getPolizas().map(p => {
         if (p.clienteId === clienteObj.id) {
@@ -3869,16 +3957,323 @@ function agregarAdjuntosPolizaTemp() {
     inp.value = "";
 }
 
+// ==========================================
+// 5A. PREMIO MENSUAL (HISTORIAL DE AUMENTOS) Y ETIQUETAS DE PÓLIZA
+// ==========================================
+let tempPolizaPremios = [];
+let tempPolizaEtiquetas = [];
+let polizaEtiquetasSugeridas = [];
+
+const POLIZA_ETIQUETAS_PRESET = ["Recotizar", "Para ver", "Revisar cobertura"];
+
+// Acepta "35.000", "35000", "$ 35.000,50", "35000.5"
+function parseMontoAR(raw) {
+    let txt = String(raw ?? "").replace(/[$\s]/g, "").trim();
+    if (!txt) return null;
+    if (txt.includes(",") && txt.includes(".")) {
+        txt = txt.replace(/\./g, "").replace(",", ".");
+    } else if (txt.includes(",")) {
+        txt = txt.replace(",", ".");
+    } else if (/^\d{1,3}(\.\d{3})+$/.test(txt)) {
+        txt = txt.replace(/\./g, "");
+    }
+    const num = Number(txt);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return Math.round(num * 100) / 100;
+}
+
+function formatPctAbsAR(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(pct)) return "";
+    return `${Math.abs(pct).toLocaleString("es-AR", { maximumFractionDigits: 1 })}%`;
+}
+
+function formatPctAR(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(pct)) return "";
+    return `${pct > 0 ? "+" : ""}${pct.toLocaleString("es-AR", { maximumFractionDigits: 1 })}%`;
+}
+
+function ordenarPremios(list) {
+    return (Array.isArray(list) ? list : [])
+        .filter(pr => pr && pr.fecha && Number.isFinite(Number(pr.monto)))
+        .map(pr => ({ id: pr.id || nextUid("PRM"), fecha: pr.fecha, monto: Number(pr.monto) }))
+        .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
+}
+
+function getPremiosPoliza(p) {
+    return ordenarPremios(p && p.premios);
+}
+
+// Devuelve los premios en orden cronológico con la variación contra el anterior
+function premiosConVariacion(premios) {
+    const ordenados = ordenarPremios(premios);
+    return ordenados.map((pr, i) => {
+        const prev = i > 0 ? ordenados[i - 1] : null;
+        const diff = prev ? pr.monto - prev.monto : null;
+        const pct = prev && prev.monto > 0 ? (diff / prev.monto) * 100 : null;
+        return { ...pr, anterior: prev, diff, pct };
+    });
+}
+
+function getPremioResumen(p) {
+    const lista = premiosConVariacion(getPremiosPoliza(p));
+    if (lista.length === 0) return null;
+    const actual = lista[lista.length - 1];
+    const primero = lista[0];
+    const totalPct = lista.length > 1 && primero.monto > 0 ? ((actual.monto - primero.monto) / primero.monto) * 100 : null;
+    return { actual, primero, cantidad: lista.length, ultimaPct: actual.pct, ultimaDiff: actual.diff, totalPct };
+}
+
+function variacionBadgeHtml(diff, pct) {
+    if (diff === null || diff === undefined) return `<span class="premio-var premio-var-base">Inicial</span>`;
+    if (diff === 0) return `<span class="premio-var premio-var-igual">= Sin cambio</span>`;
+    const sube = diff > 0;
+    return `<span class="premio-var ${sube ? "premio-var-sube" : "premio-var-baja"}" title="${sube ? "Aumento" : "Baja"} de ${escapeAttr(formatMoneyARS(Math.abs(diff)))}">
+        <i class="fa-solid ${sube ? "fa-arrow-trend-up" : "fa-arrow-trend-down"}"></i> ${sube ? "Aumento" : "Baja"} ${sube ? "+" : "−"}${escapeHtml(formatPctAbsAR(pct))} (${sube ? "+" : "−"}${escapeHtml(formatMoneyARS(Math.abs(diff)))})
+    </span>`;
+}
+
+// Lista de premios (más reciente arriba). removeFn recibe el id del premio.
+function renderPremiosListHtml(premios, removeFnBuilder = null) {
+    const lista = premiosConVariacion(premios);
+    if (lista.length === 0) {
+        return `<p class="muted-text">Todavía no hay premios cargados. Cargá la fecha y el monto de cada cuota para seguir los aumentos.</p>`;
+    }
+    const resumenTotal = lista.length > 1 && lista[0].monto > 0
+        ? ((lista[lista.length - 1].monto - lista[0].monto) / lista[0].monto) * 100
+        : null;
+    const filas = [...lista].reverse().map((pr, i) => `
+        <div class="premio-row ${i === 0 ? "is-actual" : ""}">
+            <span class="premio-fecha">${formatDate(pr.fecha)}</span>
+            <span class="premio-monto">${escapeHtml(formatMoneyARS(pr.monto))}</span>
+            ${variacionBadgeHtml(pr.diff, pr.pct)}
+            ${i === 0 ? `<span class="premio-actual-tag">Actual</span>` : ""}
+            ${removeFnBuilder ? `<button type="button" class="premio-remove" onclick="${removeFnBuilder(pr.id)}" title="Quitar este premio" aria-label="Quitar este premio"><i class="fa-solid fa-xmark"></i></button>` : ""}
+        </div>
+    `).join("");
+    const resumen = resumenTotal !== null
+        ? `<div class="premio-resumen"><i class="fa-solid fa-chart-line"></i> Desde ${formatDate(lista[0].fecha)} el premio pasó de <strong>${escapeHtml(formatMoneyARS(lista[0].monto))}</strong> a <strong>${escapeHtml(formatMoneyARS(lista[lista.length - 1].monto))}</strong> (${escapeHtml(formatPctAR(resumenTotal))} acumulado).</div>`
+        : "";
+    return `${resumen}<div class="premios-list">${filas}</div>`;
+}
+
+function renderPolizaPremiosTemp() {
+    const cont = document.getElementById("pol-premios-list");
+    if (!cont) return;
+    cont.innerHTML = renderPremiosListHtml(tempPolizaPremios, id => `quitarPremioPolizaTemp('${id}')`);
+}
+
+function agregarPremioPolizaTemp() {
+    const fechaInp = document.getElementById("pol-premio-fecha");
+    const montoInp = document.getElementById("pol-premio-monto");
+    const fecha = fechaInp?.value || "";
+    const monto = parseMontoAR(montoInp?.value);
+    if (!fecha) { alert("Elegí la fecha del premio."); fechaInp?.focus(); return; }
+    if (monto === null) { alert("Escribí un monto válido. Ej: 35.000"); montoInp?.focus(); return; }
+    const existente = tempPolizaPremios.find(pr => pr.fecha === fecha);
+    if (existente) {
+        if (!confirm(`Ya hay un premio cargado el ${formatDate(fecha)} (${formatMoneyARS(existente.monto)}). ¿Reemplazarlo por ${formatMoneyARS(monto)}?`)) return;
+        existente.monto = monto;
+    } else {
+        tempPolizaPremios.push({ id: nextUid("PRM"), fecha, monto });
+    }
+    tempPolizaPremios = ordenarPremios(tempPolizaPremios);
+    if (montoInp) montoInp.value = "";
+    if (fechaInp) fechaInp.value = addMonthsToIsoDate(fecha, 1);
+    renderPolizaPremiosTemp();
+    montoInp?.focus();
+}
+
+function quitarPremioPolizaTemp(id) {
+    tempPolizaPremios = tempPolizaPremios.filter(pr => pr.id !== id);
+    renderPolizaPremiosTemp();
+}
+
+// Carga rápida desde el detalle de la póliza (se guarda al instante)
+function agregarPremioDesdeDetalle(polizaId) {
+    const fecha = document.getElementById("det-premio-fecha")?.value || "";
+    const monto = parseMontoAR(document.getElementById("det-premio-monto")?.value);
+    if (!fecha) { alert("Elegí la fecha del premio."); return; }
+    if (monto === null) { alert("Escribí un monto válido. Ej: 35.000"); return; }
+    const polizas = DB.getPolizas();
+    const idx = polizas.findIndex(p => p.id === polizaId);
+    if (idx === -1) return;
+    const prev = polizas[idx];
+    let premios = getPremiosPoliza(prev);
+    const existente = premios.find(pr => pr.fecha === fecha);
+    if (existente) {
+        if (!confirm(`Ya hay un premio cargado el ${formatDate(fecha)} (${formatMoneyARS(existente.monto)}). ¿Reemplazarlo por ${formatMoneyARS(monto)}?`)) return;
+        existente.monto = monto;
+    } else {
+        premios.push({ id: nextUid("PRM"), fecha, monto });
+    }
+    const updated = { ...prev, premios: ordenarPremios(premios) };
+    polizas[idx] = updated;
+    DB.saveAllPolizas(polizas);
+    registrarCambiosPolizaEnActividad(prev, updated);
+    renderPolizas();
+    verDetalle(polizaId);
+}
+
+function quitarPremioDesdeDetalle(polizaId, premioId) {
+    const polizas = DB.getPolizas();
+    const idx = polizas.findIndex(p => p.id === polizaId);
+    if (idx === -1) return;
+    const prev = polizas[idx];
+    const pr = getPremiosPoliza(prev).find(x => x.id === premioId);
+    if (!pr || !confirm(`¿Quitar el premio del ${formatDate(pr.fecha)} (${formatMoneyARS(pr.monto)})?`)) return;
+    polizas[idx] = { ...prev, premios: getPremiosPoliza(prev).filter(x => x.id !== premioId) };
+    DB.saveAllPolizas(polizas);
+    registrarActividad("PREMIO", `Se quitó el premio del ${formatDate(pr.fecha)} (${formatMoneyARS(pr.monto)}) de la póliza #${prev.numero} de ${prev.clienteNombre}.`);
+    renderPolizas();
+    verDetalle(polizaId);
+}
+
+// ---- Etiquetas de póliza (Recotizar, Para ver, etc.) ----
+function getEtiquetasPoliza(p) {
+    return Array.isArray(p && p.etiquetas) ? p.etiquetas.map(t => String(t).trim()).filter(Boolean) : [];
+}
+
+function getAllPolizaEtiquetas() {
+    const map = new Map();
+    POLIZA_ETIQUETAS_PRESET.forEach(t => map.set(normalizeSearchText(t), t));
+    DB.getPolizas().forEach(p => getEtiquetasPoliza(p).forEach(t => {
+        const k = normalizeSearchText(t);
+        if (!map.has(k)) map.set(k, t);
+    }));
+    return [...map.values()];
+}
+
+function etiquetaPolizaClase(tag) {
+    const k = normalizeSearchText(tag);
+    if (k.includes("recotiz")) return "etq-pol-recotizar";
+    if (k === "ver" || k.includes("para ver") || k.includes("revisar")) return "etq-pol-ver";
+    return "";
+}
+
+function etiquetaPolizaChipHtml(tag, removeOnclick = "") {
+    return `<span class="etiqueta-chip etiqueta-poliza ${etiquetaPolizaClase(tag)}"><i class="fa-solid fa-bookmark"></i> ${escapeHtml(tag)}${removeOnclick ? ` <button type="button" class="etiqueta-chip-remove" onclick="${removeOnclick}" title="Quitar etiqueta">×</button>` : ""}</span>`;
+}
+
+function renderPolizaEtiquetasModal() {
+    const wrap = document.getElementById("pol-etiquetas-seleccionadas");
+    const bar = document.getElementById("pol-etiquetas-existentes-bar");
+    if (!wrap || !bar) return;
+    wrap.innerHTML = tempPolizaEtiquetas.length === 0
+        ? `<span class="muted-text" style="font-size:0.74rem;">Sin etiquetas. Usalas para marcar pólizas para recotizar o revisar.</span>`
+        : tempPolizaEtiquetas.map((tag, idx) => etiquetaPolizaChipHtml(tag, `quitarEtiquetaPolizaModal(${idx})`)).join("");
+    polizaEtiquetasSugeridas = getAllPolizaEtiquetas().filter(tag =>
+        !tempPolizaEtiquetas.some(t => normalizeSearchText(t) === normalizeSearchText(tag)));
+    bar.innerHTML = polizaEtiquetasSugeridas.length === 0 ? "" :
+        `<span class="muted-text" style="font-size:0.71rem;">Rápidas:</span>` + polizaEtiquetasSugeridas.map((tag, i) =>
+            `<button type="button" class="etiqueta-preset-btn" onclick="agregarEtiquetaRapidaPolizaModal(${i})">+ ${escapeHtml(tag)}</button>`).join("");
+}
+
+function agregarEtiquetaPolizaModal() {
+    const inp = document.getElementById("pol-nueva-etiqueta");
+    const val = (inp?.value || "").trim();
+    if (!val) return;
+    if (!tempPolizaEtiquetas.some(t => normalizeSearchText(t) === normalizeSearchText(val))) tempPolizaEtiquetas.push(val);
+    inp.value = "";
+    renderPolizaEtiquetasModal();
+}
+
+function agregarEtiquetaRapidaPolizaModal(i) {
+    const tag = polizaEtiquetasSugeridas[i];
+    if (!tag) return;
+    if (!tempPolizaEtiquetas.some(t => normalizeSearchText(t) === normalizeSearchText(tag))) tempPolizaEtiquetas.push(tag);
+    renderPolizaEtiquetasModal();
+}
+
+function quitarEtiquetaPolizaModal(idx) {
+    tempPolizaEtiquetas.splice(idx, 1);
+    renderPolizaEtiquetasModal();
+}
+
+// Poner / sacar una etiqueta con un clic (desde el detalle)
+function toggleEtiquetaPoliza(polizaId, tagIdx) {
+    const tag = POLIZA_ETIQUETAS_PRESET[tagIdx];
+    const polizas = DB.getPolizas();
+    const idx = polizas.findIndex(p => p.id === polizaId);
+    if (idx === -1 || !tag) return;
+    const prev = polizas[idx];
+    const etqs = getEtiquetasPoliza(prev);
+    const tiene = etqs.some(t => normalizeSearchText(t) === normalizeSearchText(tag));
+    const nuevas = tiene ? etqs.filter(t => normalizeSearchText(t) !== normalizeSearchText(tag)) : [...etqs, tag];
+    const updated = { ...prev, etiquetas: nuevas };
+    polizas[idx] = updated;
+    DB.saveAllPolizas(polizas);
+    registrarCambiosPolizaEnActividad(prev, updated);
+    populatePolizaEtiquetasFilter();
+    renderPolizas();
+    verDetalle(polizaId);
+}
+
+function populatePolizaEtiquetasFilter() {
+    const sel = document.getElementById("filter-pol-etiqueta");
+    if (!sel) return;
+    const actual = sel.value || "TODAS";
+    const usadas = new Map();
+    DB.getPolizas().forEach(p => getEtiquetasPoliza(p).forEach(t => {
+        const k = normalizeSearchText(t);
+        usadas.set(k, { label: usadas.get(k)?.label || t, count: (usadas.get(k)?.count || 0) + 1 });
+    }));
+    const opciones = [...usadas.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label, "es"));
+    sel.innerHTML = `<option value="TODAS">Todas</option><option value="CON_ETIQUETA">Con alguna etiqueta</option>` +
+        opciones.map(([k, v]) => `<option value="${escapeAttr(k)}">${escapeHtml(v.label)} (${v.count})</option>`).join("");
+    sel.value = [...sel.options].some(o => o.value === actual) ? actual : "TODAS";
+}
+
+// ---- Registro en la campanita de lo que cambió en una póliza ----
+function registrarCambiosPolizaEnActividad(prev, next) {
+    const ref = `#${next.numero} de ${next.clienteNombre}`;
+    if (!prev) {
+        registrarActividad("POLIZA", `Se cargó la póliza ${ref} (${next.compania}, ${next.ramo || (next.bien && next.bien.tipo) || "-"}).`);
+    } else {
+        const cambios = [];
+        const campos = [
+            ["compania", "compañía"], ["numero", "número"], ["ramo", "ramo"], ["pago", "forma de pago"],
+            ["inicioVigencia", "inicio de vigencia", formatDate], ["finVigencia", "fin de vigencia", formatDate],
+            ["estado", "estado"], ["nota", "nota"]
+        ];
+        campos.forEach(([k, label, fmt]) => {
+            const a = prev[k] || "", b = next[k] || "";
+            if (String(a) !== String(b)) cambios.push(fmt ? `${label}: ${fmt(a) || "-"} → ${fmt(b) || "-"}` : (k === "nota" ? label : `${label}: ${a || "-"} → ${b || "-"}`));
+        });
+        if (JSON.stringify(prev.bien || {}) !== JSON.stringify(next.bien || {})) cambios.push("datos del riesgo");
+        if ((prev.adjuntos || []).length !== (next.adjuntos || []).length) cambios.push("adjuntos");
+        const etqPrev = getEtiquetasPoliza(prev), etqNext = getEtiquetasPoliza(next);
+        const agregadas = etqNext.filter(t => !etqPrev.some(x => normalizeSearchText(x) === normalizeSearchText(t)));
+        const quitadas = etqPrev.filter(t => !etqNext.some(x => normalizeSearchText(x) === normalizeSearchText(t)));
+        if (agregadas.length) cambios.push(`etiqueta(s) agregada(s): ${agregadas.join(", ")}`);
+        if (quitadas.length) cambios.push(`etiqueta(s) quitada(s): ${quitadas.join(", ")}`);
+        if (cambios.length) registrarActividad("POLIZA", `Se modificó la póliza ${ref} (${cambios.join("; ")}).`);
+    }
+
+    // Premios nuevos o modificados: cada uno queda registrado con su aumento
+    const prevPremios = new Map(getPremiosPoliza(prev).map(pr => [pr.fecha, pr.monto]));
+    premiosConVariacion(getPremiosPoliza(next)).forEach(pr => {
+        if (prevPremios.get(pr.fecha) === pr.monto) return;
+        const varTxt = pr.diff === null
+            ? ""
+            : pr.diff === 0 ? " (sin cambio)" : ` (${pr.diff > 0 ? "aumento" : "baja"} del ${formatPctAbsAR(pr.pct)} vs ${formatMoneyARS(pr.anterior.monto)})`;
+        registrarActividad("PREMIO", `Póliza ${ref}: premio de ${formatMoneyARS(pr.monto)} desde el ${formatDate(pr.fecha)}${varTxt}.`);
+    });
+}
+
 function openPolizaModal(polizaId = null, preselectedClienteId = null) {
     const form = document.getElementById("form-poliza");
     form.reset();
     document.getElementById("pol-id").value = "";
     renderCompanyFiltersAndSelects();
     tempPolizaAdjuntos = [];
+    tempPolizaPremios = [];
+    tempPolizaEtiquetas = [];
 
     if (polizaId) {
         const p = DB.getPolizas().find(item => item.id === polizaId);
         if (p) {
+            tempPolizaPremios = getPremiosPoliza(p).map(pr => ({ ...pr }));
+            tempPolizaEtiquetas = getEtiquetasPoliza(p);
             document.getElementById("modal-poliza-title").innerHTML = `<i class="fa-solid fa-pen"></i> Editar Póliza #${escapeHtml(p.numero)}`;
             document.getElementById("pol-id").value = p.id;
             populateClientesSelect(p.clienteId);
@@ -3929,6 +4324,10 @@ function openPolizaModal(polizaId = null, preselectedClienteId = null) {
     onRamoChange();
     toggleEfectivoCobranzaBox();
     renderPolizaAdjuntosTemp();
+    const premioFechaInp = document.getElementById("pol-premio-fecha");
+    if (premioFechaInp) premioFechaInp.value = getTodayIsoLocal();
+    renderPolizaPremiosTemp();
+    renderPolizaEtiquetasModal();
     openModal("modal-poliza");
     updatePolizaNumeroHint();
 }
@@ -4027,7 +4426,21 @@ document.getElementById("form-poliza").addEventListener("submit", (e) => {
             : []
     };
 
+    // Premio escrito pero sin tocar "Agregar": se suma igual
+    const premioMontoPend = parseMontoAR(document.getElementById("pol-premio-monto")?.value);
+    const premioFechaPend = document.getElementById("pol-premio-fecha")?.value || "";
+    if (premioMontoPend !== null && premioFechaPend) {
+        tempPolizaPremios.push({ id: nextUid("PRM"), fecha: premioFechaPend, monto: premioMontoPend });
+    }
+    const etiquetaPend = document.getElementById("pol-nueva-etiqueta")?.value.trim();
+    if (etiquetaPend && !tempPolizaEtiquetas.some(t => normalizeSearchText(t) === normalizeSearchText(etiquetaPend))) {
+        tempPolizaEtiquetas.push(etiquetaPend);
+    }
+    polizaObj.premios = ordenarPremios(tempPolizaPremios);
+    polizaObj.etiquetas = [...tempPolizaEtiquetas];
+
     DB.upsertPoliza(polizaObj);
+    registrarCambiosPolizaEnActividad(existingPoliza, polizaObj);
     closeModal("modal-poliza");
     renderPolizas();
     renderClientesPage();
@@ -4148,6 +4561,8 @@ function reactivarPoliza(polizaId) {
         return p;
     });
     DB.saveAllPolizas(polizas);
+    const pReact = polizas.find(p => p.id === polizaId);
+    if (pReact) registrarActividad("POLIZA", `Se reactivó la póliza #${pReact.numero} de ${pReact.clienteNombre} (${pReact.compania}).`);
     renderPolizas();
     renderClientesPage();
     renderCompaniasWorkspace();
@@ -4180,6 +4595,8 @@ document.getElementById("form-anular-poliza").addEventListener("submit", (e) => 
     });
 
     DB.saveAllPolizas(polizas);
+    const pAnul = polizas.find(p => p.id === id);
+    if (pAnul) registrarActividad("POLIZA", `Se anuló la póliza #${pAnul.numero} de ${pAnul.clienteNombre} (${pAnul.compania}) — ${motivo}, ${formatDate(fecha)}.`);
     closeModal("modal-anular-poliza");
     closeModal("modal-detalle");
     renderPolizas();
@@ -4191,7 +4608,9 @@ document.getElementById("form-anular-poliza").addEventListener("submit", (e) => 
 
 function eliminarPoliza(id) {
     if (!confirm("¿Seguro que desea eliminar esta póliza?")) return;
+    const pBorr = DB.getPolizas().find(p => p.id === id);
     DB.deletePoliza(id);
+    if (pBorr) registrarActividad("POLIZA", `Se eliminó la póliza #${pBorr.numero} de ${pBorr.clienteNombre} (${pBorr.compania}).`);
     selectedPolizaIds.delete(id);
     updatePolizasBulkBar();
     renderPolizas();
@@ -4240,7 +4659,9 @@ function updatePolizasBulkBar() {
 function eliminarPolizasSeleccionadas() {
     if (selectedPolizaIds.size === 0) return;
     if (!confirm(`¿Seguro que desea eliminar ${selectedPolizaIds.size} póliza(s) seleccionada(s)?`)) return;
+    const numsBorr = DB.getPolizas().filter(p => selectedPolizaIds.has(p.id)).map(p => `#${p.numero}`);
     DB.deletePolizasByIds(Array.from(selectedPolizaIds));
+    registrarActividad("POLIZA", `Se eliminaron ${numsBorr.length} póliza(s): ${numsBorr.slice(0, 8).join(", ")}${numsBorr.length > 8 ? "…" : ""}.`);
     selectedPolizaIds.clear();
     updatePolizasBulkBar();
     renderPolizas();
@@ -4269,6 +4690,8 @@ function limpiarTodosFiltrosPolizas() {
     if (estSel) estSel.value = "TODOS";
     const efChk = document.getElementById("filter-pol-efectivo");
     if (efChk) efChk.checked = false;
+    const etqSel = document.getElementById("filter-pol-etiqueta");
+    if (etqSel) etqSel.value = "TODAS";
     const searchInp = document.getElementById("search-input");
     if (searchInp) searchInp.value = "";
     document.getElementById("btn-clear-search")?.classList.add("hidden");
@@ -4718,6 +5141,7 @@ function getFilteredPolizasList() {
     const selRamo = document.getElementById("filter-pol-ramo")?.value || "TODOS";
     const selEstado = document.getElementById("filter-pol-estado")?.value || "TODOS";
     const onlyEfectivo = !!document.getElementById("filter-pol-efectivo")?.checked;
+    const selEtiqueta = document.getElementById("filter-pol-etiqueta")?.value || "TODAS";
     const sortBy = document.getElementById("sort-polizas")?.value || "DEFAULT";
 
     let list = [...allPolizas];
@@ -4741,6 +5165,12 @@ function getFilteredPolizasList() {
         list = list.filter(p => normalizeSearchText(p.pago).includes("efectivo"));
     }
 
+    if (selEtiqueta === "CON_ETIQUETA") {
+        list = list.filter(p => getEtiquetasPoliza(p).length > 0);
+    } else if (selEtiqueta !== "TODAS") {
+        list = list.filter(p => getEtiquetasPoliza(p).some(t => normalizeSearchText(t) === selEtiqueta));
+    }
+
     if (currentQuickFilter === "PROXIMAS") {
         list = list.filter(p => isPolizaProximaAVencer(p));
     } else if (currentQuickFilter === "COBRANZAS_HOY") {
@@ -4755,7 +5185,7 @@ function getFilteredPolizasList() {
         list = list.filter(p => {
             const b = p.bien || {};
             // Solo: nombre, apellido, DNI/CUIT, patente y número de póliza
-            const hay = [p.clienteNombre, p.clienteDni, p.numero, b.patente].map(normalizeSearchText).join(" ");
+            const hay = [p.clienteNombre, p.clienteDni, p.numero, b.patente, ...getEtiquetasPoliza(p)].map(normalizeSearchText).join(" ");
             return hay.includes(term);
         });
     }
@@ -4780,6 +5210,7 @@ function getFilteredPolizasList() {
 function renderPolizas() {
     const allPolizas = DB.getPolizas();
     renderPolizasKpisYDistribucion(allPolizas);
+    populatePolizaEtiquetasFilter();
 
     const tbody = document.getElementById("policies-tbody");
     const allFiltered = getFilteredPolizasList();
@@ -4837,6 +5268,14 @@ function renderPolizas() {
                ` : ""}`
             : `<span>${escapeHtml(p.pago)}</span>`;
 
+        const premioRes = getPremioResumen(p);
+        const premioHtml = premioRes
+            ? `<div class="premio-mini" title="Premio vigente desde el ${formatDate(premioRes.actual.fecha)}${premioRes.totalPct !== null ? ` · ${formatPctAR(premioRes.totalPct)} acumulado desde ${formatDate(premioRes.primero.fecha)}` : ""}">
+                   Premio: ${escapeHtml(formatMoneyARS(premioRes.actual.monto))}
+                   ${premioRes.ultimaDiff ? `<span class="premio-var-mini ${premioRes.ultimaDiff > 0 ? "premio-var-sube" : "premio-var-baja"}"><i class="fa-solid ${premioRes.ultimaDiff > 0 ? "fa-caret-up" : "fa-caret-down"}"></i>${escapeHtml(formatPctAbsAR(premioRes.ultimaPct))}</span>` : ""}
+               </div>`
+            : "";
+
         let estadoBadge = `<span class="badge badge-auto pol-soft">Vigente</span>`;
         if (stVigencia === "ANULADA") {
             estadoBadge = `<span class="badge badge-anulada pol-soft">Anulada</span>` +
@@ -4857,6 +5296,8 @@ function renderPolizas() {
             ? `<span class="numero-alerta-icon" title="${escapeAttr(numTip)}" aria-label="${escapeAttr(numTip)}"><i class="fa-solid fa-triangle-exclamation"></i></span>`
             : "";
         const iconosPolizaHtml = (numAlertHtml || siniestroBadge) ? `<div class="pol-iconos">${numAlertHtml}${siniestroBadge}</div>` : "";
+        const etqPol = getEtiquetasPoliza(p);
+        const etqPolHtml = etqPol.length ? `<div class="etiquetas-chips-wrap">${etqPol.map(t => etiquetaPolizaChipHtml(t)).join("")}</div>` : "";
 
         const renuevaParent = p.renuevaDeId ? polizasById.get(p.renuevaDeId) : null;
         const hiloHtml = renuevaParent
@@ -4893,6 +5334,7 @@ function renderPolizas() {
             <td>
                 <div class="pol-num-line"><strong>#${escapeHtml(p.numero)}</strong>${iconosPolizaHtml}</div>
                 ${hiloHtml}
+                ${etqPolHtml}
             </td>
             <td>
                 <strong>${escapeHtml(p.clienteNombre)}</strong>
@@ -4909,7 +5351,7 @@ function renderPolizas() {
                 <span class="${finClass}">${formatDate(p.finVigencia)}</span>
                 ${finExtra}
             </td>
-            <td>${pagoHtml}</td>
+            <td>${pagoHtml}${premioHtml}</td>
             <td>${estadoBadge}</td>
             <td>
                 <div class="actions-cell-nowrap">
@@ -5003,6 +5445,29 @@ function verDetalle(id) {
         `).join("")
         : "";
 
+    const etqDetalle = getEtiquetasPoliza(p);
+    const etiquetasPolizaDetalleHtml = `
+        <div class="detalle-etiquetas-pol">
+            <strong><i class="fa-solid fa-bookmark"></i> Etiquetas de la póliza:</strong>
+            ${POLIZA_ETIQUETAS_PRESET.map((t, i) => {
+                const on = etqDetalle.some(x => normalizeSearchText(x) === normalizeSearchText(t));
+                return `<button type="button" class="etiqueta-preset-btn ${on ? `is-on ${etiquetaPolizaClase(t)}` : ""}" onclick="toggleEtiquetaPoliza('${p.id}', ${i})" title="${on ? "Quitar" : "Marcar"} «${escapeAttr(t)}»">${on ? `<i class="fa-solid fa-bookmark"></i>` : "+"} ${escapeHtml(t)}</button>`;
+            }).join("")}
+            ${etqDetalle.filter(t => !POLIZA_ETIQUETAS_PRESET.some(x => normalizeSearchText(x) === normalizeSearchText(t))).map(t => etiquetaPolizaChipHtml(t)).join("")}
+            <span class="muted-text" style="font-size:0.72rem;">(un clic marca o desmarca)</span>
+        </div>`;
+
+    const premiosDetalleHtml = `
+        <hr>
+        <h4 class="premios-title"><i class="fa-solid fa-money-bill-trend-up"></i> Premio mensual e historial de aumentos</h4>
+        <div class="inline-form premio-add-row">
+            <input type="date" id="det-premio-fecha" value="${getTodayIsoLocal()}" title="Fecha desde la que rige el premio">
+            <input type="text" id="det-premio-monto" inputmode="decimal" placeholder="Monto (Ej: 35.000)" onkeydown="if(event.key==='Enter'){event.preventDefault(); agregarPremioDesdeDetalle('${p.id}');}">
+            <button type="button" class="btn-primary btn-xs" onclick="agregarPremioDesdeDetalle('${p.id}')"><i class="fa-solid fa-plus"></i> Agregar premio</button>
+        </div>
+        ${renderPremiosListHtml(getPremiosPoliza(p), id => `quitarPremioDesdeDetalle('${p.id}', '${id}')`)}
+    `;
+
     const cliTagsDetalle = (cliObj && Array.isArray(cliObj.etiquetas) && cliObj.etiquetas.length > 0)
         ? `<p><strong>Etiquetas del asegurado:</strong> ${cliObj.etiquetas.map(t => `<span class="etiqueta-chip"><i class="fa-solid fa-tag"></i> ${escapeHtml(t)}</span>`).join(" ")}</p>`
         : "";
@@ -5012,6 +5477,7 @@ function verDetalle(id) {
         <p><strong>Asegurado:</strong> ${escapeHtml(p.clienteNombre)} (DNI/CUIT: ${escapeHtml(p.clienteDni)})</p>
         <p><strong>Contacto:</strong> ${escapeHtml(p.clienteTelefono || "-")} • ${escapeHtml(p.clienteMail || "-")} • ${escapeHtml(p.clienteDomicilio || "-")}</p>
         ${cliTagsDetalle}
+        ${etiquetasPolizaDetalleHtml}
         ${anulacionHtml}
         <hr>
         <p><strong>Ramo:</strong> ${escapeHtml(ramoText)}</p>
@@ -5028,6 +5494,7 @@ function verDetalle(id) {
             if (!sins.length) return "";
             return `<p><button type="button" class="badge-siniestro-link" onclick="irASiniestroDePoliza('${p.id}')"><i class="fa-solid fa-car-burst"></i> ${sins.length === 1 ? "Esta póliza tiene un siniestro cargado (#" + escapeHtml(sins[0].numero) + ")" : "Esta póliza tiene " + sins.length + " siniestros cargados"} — ver</button></p>`;
         })()}
+        ${premiosDetalleHtml}
         ${historialPagosHtml}
         ${adjuntosHtml}
     `;
@@ -5298,6 +5765,9 @@ document.getElementById("form-masiva").addEventListener("submit", (e) => {
                     polizaObj.vencimientoEfectivo = esEfectivoImp ? (prev.vencimientoEfectivo || polizaObj.finVigencia) : "";
                     polizaObj.avisoCobranzaActivo = esEfectivoImp ? (prev.avisoCobranzaActivo !== false) : false;
                     polizaObj.notaCobranza = prev.notaCobranza || "";
+                    // Lo cargado a mano en Ordo no se pierde al reimportar la cartera
+                    polizaObj.premios = Array.isArray(prev.premios) ? prev.premios : [];
+                    polizaObj.etiquetas = Array.isArray(prev.etiquetas) ? prev.etiquetas : [];
                 } else {
                     polizaObj.vencimientoEfectivo = esEfectivoImp ? polizaObj.finVigencia : "";
                     polizaObj.avisoCobranzaActivo = esEfectivoImp;
@@ -5331,6 +5801,10 @@ document.getElementById("form-masiva").addEventListener("submit", (e) => {
 
             DB.saveAllClientes(clientes);
             DB.saveAllPolizas(polizas);
+            registrarActividad("IMPORTACION",
+                `Se importó la cartera de ${compania}${file && file.name ? ` (archivo ${file.name})` : ""}: ` +
+                `${polizasCreadas} póliza(s) nueva(s), ${polizasActualizadas} actualizada(s), ` +
+                `${clientesCreados} asegurado(s) nuevo(s) y ${clientesActualizados} actualizado(s).`);
 
             closeModal("modal-masiva");
             document.getElementById("form-masiva").reset();
@@ -7386,7 +7860,26 @@ document.getElementById("form-siniestro").addEventListener("submit", (e) => {
         fechaCierre
     };
 
+    const sinPrevio = existingId ? DB.getSiniestros().find(s => s.id === existingId) : null;
     DB.upsertSiniestro(siniestroObj);
+    {
+        const estLabel = (SINIESTRO_ESTADOS[estado] || {}).label || estado;
+        let msg;
+        if (!sinPrevio) {
+            msg = `Se cargó el siniestro #${numero} de ${cliente.nombre} (póliza #${poliza.numero}, ${compania}) — ${estLabel}.`;
+        } else {
+            const cambios = [];
+            if (sinPrevio.estado !== estado) {
+                cambios.push(`estado: ${(SINIESTRO_ESTADOS[sinPrevio.estado] || {}).label || sinPrevio.estado} → ${estLabel}`);
+            }
+            const nuevasGestiones = siniestroObj.gestiones.length - (sinPrevio.gestiones || []).length;
+            if (nuevasGestiones > 0) cambios.push(`${nuevasGestiones} gestión(es) nueva(s)`);
+            const nuevosDocs = siniestroObj.documentos.length - (Array.isArray(sinPrevio.documentos) ? sinPrevio.documentos.length : 0);
+            if (nuevosDocs > 0) cambios.push(`${nuevosDocs} documento(s) nuevo(s)`);
+            msg = `Se modificó el siniestro #${numero} de ${cliente.nombre}${cambios.length ? ` (${cambios.join(", ")})` : ""}.`;
+        }
+        registrarActividad("SINIESTRO", msg);
+    }
     closeModal("modal-siniestro");
     renderSiniestros();
     syncSystemNotifications();
@@ -7740,13 +8233,498 @@ function renderSiniestros() {
 
 function eliminarSiniestro(id) {
     if (!confirm("¿Seguro que desea eliminar este siniestro?")) return;
+    const sBorr = DB.getSiniestros().find(s => s.id === id);
     DB.deleteSiniestro(id);
+    if (sBorr) registrarActividad("SINIESTRO", `Se eliminó el siniestro #${sBorr.numero} de ${sBorr.clienteNombre}.`);
     expandedSiniestroGestionesIds.delete(id);
     expandedSiniestroRelatoIds.delete(id);
     renderSiniestros();
     syncSystemNotifications();
     renderInicioClosableNotices();
 }
+
+// ==========================================
+// 7A. SOPORTE ORDO (problemas, sugerencias y pedidos de plan)
+//   Por ahora los pedidos se envían por mail con FormSubmit
+//   (servicio gratuito sin servidor propio). Cambiar SOPORTE_EMAIL
+//   cuando haya una casilla o sistema de tickets definitivo.
+// ==========================================
+const SOPORTE_EMAIL = "ginapenelli@gmail.com";
+const SOPORTE_ENDPOINT = `https://formsubmit.co/ajax/${SOPORTE_EMAIL}`;
+const SOPORTE_CATEGORIAS = {
+    PROBLEMA: { label: "Problema", desc: "Algo no funciona o da error", icon: "fa-bug" },
+    SUGERENCIA: { label: "Sugerencia", desc: "Una idea para mejorar Ordo", icon: "fa-lightbulb" },
+    PLAN: { label: "Subir de plan", desc: "Quiero ampliar mi plan", icon: "fa-rocket" }
+};
+
+function getSoporteTickets() {
+    try {
+        const list = JSON.parse(localStorage.getItem("mp_soporte_tickets")) || [];
+        return Array.isArray(list) ? list : [];
+    } catch {
+        return [];
+    }
+}
+
+function saveSoporteTickets(list) {
+    localStorage.setItem("mp_soporte_tickets", JSON.stringify(list.slice(0, 200)));
+}
+
+function getSoporteUsuario() {
+    const perfil = DB.getPasProfile();
+    return {
+        usuario: document.getElementById("current-user")?.textContent.trim() || VALID_USER,
+        mail: perfil.mail || "",
+        matricula: perfil.matricula || ""
+    };
+}
+
+function renderSoporteView() {
+    const u = getSoporteUsuario();
+    const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val || "—"; };
+    set("sop-dato-usuario", u.usuario);
+    set("sop-dato-matricula", u.matricula || "Sin cargar en Perfil");
+    const mailInp = document.getElementById("sop-mail");
+    if (mailInp && !mailInp.value) mailInp.value = u.mail;
+    renderSoporteHistorial();
+}
+
+function setSoporteCategoria(cat) {
+    const hidden = document.getElementById("sop-categoria");
+    if (hidden) hidden.value = cat;
+    document.querySelectorAll(".sop-cat-card").forEach(card => {
+        const on = card.dataset.cat === cat;
+        card.classList.toggle("active", on);
+        card.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const txt = document.getElementById("sop-mensaje");
+    if (txt) {
+        txt.placeholder = cat === "PROBLEMA"
+            ? "Contanos qué pasó: en qué sección estabas, qué hiciste y qué esperabas que pasara."
+            : cat === "PLAN"
+                ? "Contanos qué necesitás: más usuarios, más pólizas, alguna función en especial..."
+                : "Contanos tu idea: qué te gustaría que haga Ordo y cómo te ayudaría en el día a día.";
+    }
+}
+
+function generarNumeroTicket() {
+    const d = new Date();
+    const ymd = `${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+    return `ORDO-${ymd}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
+function armarMailtoSoporte(t) {
+    const cuerpo = [
+        `Ticket: ${t.numero}`,
+        `Categoría: ${SOPORTE_CATEGORIAS[t.categoria]?.label || t.categoria}`,
+        `Usuario: ${t.usuario}`,
+        `Mail de contacto: ${t.mail}`,
+        t.telefono ? `Teléfono: ${t.telefono}` : "",
+        t.matricula ? `Matrícula: ${t.matricula}` : "",
+        `Cartera: ${t.resumenCartera}`,
+        "",
+        t.mensaje
+    ].filter(l => l !== null).join("\n");
+    return `mailto:${SOPORTE_EMAIL}?subject=${encodeURIComponent(`[Ordo] ${SOPORTE_CATEGORIAS[t.categoria]?.label || "Pedido"} — ${t.numero}`)}&body=${encodeURIComponent(cuerpo)}`;
+}
+
+async function enviarTicketSoporte(ev) {
+    if (ev) ev.preventDefault();
+    const categoria = document.getElementById("sop-categoria")?.value || "";
+    const mensaje = (document.getElementById("sop-mensaje")?.value || "").trim();
+    const mail = (document.getElementById("sop-mail")?.value || "").trim();
+    const telefono = (document.getElementById("sop-telefono")?.value || "").trim();
+    const errorEl = document.getElementById("sop-error");
+    const mostrarError = msg => { if (errorEl) { errorEl.textContent = msg; errorEl.classList.toggle("hidden", !msg); } };
+
+    if (!SOPORTE_CATEGORIAS[categoria]) return mostrarError("Elegí una categoría: problema, sugerencia o subir de plan.");
+    if (mensaje.length < 10) return mostrarError("Contanos un poco más en el pedido (al menos 10 caracteres).");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) return mostrarError("Escribí un mail de contacto válido para que el soporte pueda responderte.");
+    mostrarError("");
+
+    const u = getSoporteUsuario();
+    const polizas = DB.getPolizas();
+    const ticket = {
+        id: nextUid("TCK"),
+        numero: generarNumeroTicket(),
+        categoria,
+        mensaje,
+        mail,
+        telefono,
+        usuario: u.usuario,
+        matricula: u.matricula,
+        resumenCartera: `${DB.getClientes().length} asegurados · ${polizas.length} pólizas (${polizas.filter(p => getPolizaVigenciaStatus(p) === "VIGENTE").length} vigentes) · ${DB.getCompanias().length} compañías`,
+        fechaHora: formatNowDateTime(),
+        estado: "ENVIANDO"
+    };
+
+    const btn = document.getElementById("sop-btn-enviar");
+    if (btn) { btn.disabled = true; btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Enviando...`; }
+
+    let enviado = false;
+    try {
+        const resp = await fetch(SOPORTE_ENDPOINT, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({
+                _subject: `[Ordo] ${SOPORTE_CATEGORIAS[categoria].label} — ${ticket.numero}`,
+                _template: "table",
+                _captcha: "false",
+                _replyto: mail,
+                "Ticket": ticket.numero,
+                "Categoría": SOPORTE_CATEGORIAS[categoria].label,
+                "Usuario": ticket.usuario,
+                "Mail de contacto": mail,
+                "Teléfono": telefono || "-",
+                "Matrícula": ticket.matricula || "-",
+                "Cartera": ticket.resumenCartera,
+                "Fecha": ticket.fechaHora,
+                "Pedido": mensaje
+            })
+        });
+        const data = await resp.json().catch(() => ({}));
+        enviado = resp.ok && (data.success === true || data.success === "true");
+    } catch (err) {
+        console.error("Soporte: no se pudo enviar", err);
+        enviado = false;
+    }
+
+    ticket.estado = enviado ? "ENVIADO" : "PENDIENTE";
+    saveSoporteTickets([ticket, ...getSoporteTickets()]);
+    registrarActividad("SOPORTE", `Se ${enviado ? "envió" : "registró"} el pedido de soporte ${ticket.numero} (${SOPORTE_CATEGORIAS[categoria].label}).`);
+
+    if (btn) { btn.disabled = false; btn.innerHTML = `<i class="fa-solid fa-paper-plane"></i> Enviar pedido`; }
+    mostrarResultadoSoporte(ticket);
+}
+
+function mostrarResultadoSoporte(ticket) {
+    const form = document.getElementById("form-soporte");
+    const res = document.getElementById("sop-resultado");
+    if (!form || !res) return;
+    const ok = ticket.estado === "ENVIADO";
+    res.innerHTML = `
+        <div class="sop-ok-icon ${ok ? "" : "is-pend"}"><i class="fa-solid ${ok ? "fa-circle-check" : "fa-envelope-open-text"}"></i></div>
+        <h3>${ok ? "¡Recibimos tu pedido!" : "Tu pedido quedó registrado"}</h3>
+        <p>${ok
+            ? "El soporte de Ordo se comunicará con vos lo antes posible."
+            : "No pudimos enviarlo automáticamente. Tocá «Enviar por mail» para mandarlo desde tu correo y el soporte de Ordo se comunicará con vos lo antes posible."}</p>
+        <p class="muted-text">N° de pedido: <strong>${escapeHtml(ticket.numero)}</strong> · Te respondemos a ${escapeHtml(ticket.mail)}</p>
+        <div class="sop-res-actions">
+            ${ok ? "" : `<a class="btn-primary btn-sm" style="text-decoration:none;" href="${escapeAttr(armarMailtoSoporte(ticket))}" onclick="marcarTicketEnviadoPorMail('${ticket.id}')"><i class="fa-solid fa-envelope"></i> Enviar por mail</a>`}
+            <button type="button" class="btn-outline-dark btn-sm" onclick="nuevoTicketSoporte()"><i class="fa-solid fa-plus"></i> Hacer otro pedido</button>
+        </div>`;
+    form.classList.add("hidden");
+    res.classList.remove("hidden");
+    renderSoporteHistorial();
+}
+
+function marcarTicketEnviadoPorMail(ticketId) {
+    const list = getSoporteTickets().map(t => t.id === ticketId ? { ...t, estado: "ENVIADO_MAIL" } : t);
+    saveSoporteTickets(list);
+    setTimeout(() => {
+        const res = document.getElementById("sop-resultado");
+        if (res) {
+            const p = res.querySelector("p");
+            if (p) p.textContent = "¡Listo! El soporte de Ordo se comunicará con vos lo antes posible.";
+        }
+        renderSoporteHistorial();
+    }, 400);
+}
+
+function nuevoTicketSoporte() {
+    const form = document.getElementById("form-soporte");
+    const res = document.getElementById("sop-resultado");
+    if (form) {
+        const mailPrev = document.getElementById("sop-mail")?.value || "";
+        form.reset();
+        document.getElementById("sop-mail").value = mailPrev;
+        form.classList.remove("hidden");
+    }
+    setSoporteCategoria("");
+    if (res) res.classList.add("hidden");
+}
+
+function renderSoporteHistorial() {
+    const cont = document.getElementById("sop-historial");
+    if (!cont) return;
+    const list = getSoporteTickets();
+    if (list.length === 0) {
+        cont.innerHTML = `<p class="muted-text">Todavía no enviaste pedidos al soporte.</p>`;
+        return;
+    }
+    const estadoTxt = { ENVIADO: ["Enviado", "badge-auto"], ENVIADO_MAIL: ["Enviado por mail", "badge-auto"], PENDIENTE: ["Sin enviar", "badge-warn"] };
+    cont.innerHTML = list.slice(0, 20).map(t => {
+        const cat = SOPORTE_CATEGORIAS[t.categoria] || { label: t.categoria, icon: "fa-ticket" };
+        const [txt, cls] = estadoTxt[t.estado] || ["Registrado", "badge-info"];
+        return `
+            <div class="sop-ticket-row">
+                <div class="sop-ticket-head">
+                    <span class="sop-ticket-cat"><i class="fa-solid ${cat.icon}"></i> ${escapeHtml(cat.label)}</span>
+                    <span class="badge ${cls}">${txt}</span>
+                </div>
+                <div class="sop-ticket-msg">${escapeHtml(t.mensaje)}</div>
+                <div class="muted-text">${escapeHtml(t.numero)} · ${escapeHtml(t.fechaHora)}
+                    ${t.estado === "PENDIENTE" ? ` · <a href="${escapeAttr(armarMailtoSoporte(t))}" onclick="marcarTicketEnviadoPorMail('${t.id}')">Enviar por mail</a>` : ""}
+                </div>
+            </div>`;
+    }).join("");
+}
+
+// ---------- Montaje: pestaña Soporte, premio/etiquetas en pólizas y filtros de la campanita ----------
+// (se arma desde acá, igual que Comercial, para no tener que tocar index.html)
+(function montarMejorasOrdo() {
+    // 1) Pestaña "Soporte" en la barra lateral (después de Perfil)
+    const navPerfil = document.querySelector('.nav-tab[data-tab="perfil"]');
+    if (navPerfil && !document.querySelector('.nav-tab[data-tab="soporte"]')) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nav-tab";
+        btn.dataset.tab = "soporte";
+        btn.setAttribute("onclick", "switchMainTab('soporte')");
+        btn.innerHTML = `<i class="fa-solid fa-headset"></i> <span>Soporte</span>`;
+        navPerfil.insertAdjacentElement("afterend", btn);
+    }
+
+    // 2) Vista de Soporte
+    const main = document.querySelector(".main-content");
+    if (main && !document.getElementById("view-soporte")) {
+        const view = document.createElement("div");
+        view.id = "view-soporte";
+        view.className = "hidden";
+        view.innerHTML = `
+            <div class="actions-header">
+                <h2><i class="fa-solid fa-headset"></i> Soporte Ordo</h2>
+            </div>
+            <p class="muted-text sop-intro">¿Encontraste un problema, tenés una idea para mejorar la web o querés subir de plan? Escribinos y te respondemos.</p>
+            <div class="sop-layout">
+                <div class="compania-detail-panel sop-main">
+                    <form id="form-soporte" novalidate>
+                        <h3 class="section-subtitle"><i class="fa-solid fa-user-check"></i> Tus datos</h3>
+                        <div class="sop-datos">
+                            <div class="sop-dato"><span class="muted-text">Usuario</span><strong id="sop-dato-usuario">—</strong></div>
+                            <div class="sop-dato"><span class="muted-text">Matrícula</span><strong id="sop-dato-matricula">—</strong></div>
+                        </div>
+                        <div class="form-grid">
+                            <div class="input-group">
+                                <label for="sop-mail">Mail de contacto *</label>
+                                <input type="email" id="sop-mail" placeholder="Donde querés recibir la respuesta">
+                            </div>
+                            <div class="input-group">
+                                <label for="sop-telefono">Teléfono (opcional)</label>
+                                <input type="tel" id="sop-telefono" placeholder="Ej: 3464 123456">
+                            </div>
+                        </div>
+
+                        <h3 class="section-subtitle"><i class="fa-solid fa-tag"></i> ¿Sobre qué es tu pedido? *</h3>
+                        <input type="hidden" id="sop-categoria" value="">
+                        <div class="sop-cats" role="radiogroup" aria-label="Categoría del pedido">
+                            ${Object.entries(SOPORTE_CATEGORIAS).map(([k, c]) => `
+                                <button type="button" class="sop-cat-card" data-cat="${k}" role="radio" aria-checked="false" onclick="setSoporteCategoria('${k}')">
+                                    <i class="fa-solid ${c.icon}"></i>
+                                    <strong>${c.label}</strong>
+                                    <span>${c.desc}</span>
+                                </button>`).join("")}
+                        </div>
+
+                        <div class="input-group">
+                            <label for="sop-mensaje">Tu pedido *</label>
+                            <textarea id="sop-mensaje" rows="6" maxlength="3000" placeholder="Contanos con el mayor detalle posible."></textarea>
+                        </div>
+                        <p id="sop-error" class="error-msg hidden"></p>
+                        <div class="sop-footer">
+                            <span class="muted-text"><i class="fa-solid fa-circle-info"></i> El pedido se envía con tus datos de usuario y un resumen de tu cartera para ayudarte más rápido.</span>
+                            <button type="submit" id="sop-btn-enviar" class="btn-primary"><i class="fa-solid fa-paper-plane"></i> Enviar pedido</button>
+                        </div>
+                    </form>
+                    <div id="sop-resultado" class="sop-resultado hidden" role="status" aria-live="polite"></div>
+                </div>
+                <aside class="compania-detail-panel sop-side">
+                    <h3 class="section-subtitle"><i class="fa-solid fa-clock-rotate-left"></i> Mis pedidos</h3>
+                    <div id="sop-historial"></div>
+                </aside>
+            </div>`;
+        main.appendChild(view);
+        view.querySelector("#form-soporte").addEventListener("submit", enviarTicketSoporte);
+    }
+
+    // 3) Filtro por etiqueta en Pólizas
+    const efectivoField = document.querySelector("#view-polizas .filter-field-check");
+    if (efectivoField && !document.getElementById("filter-pol-etiqueta")) {
+        const f = document.createElement("div");
+        f.className = "filter-field";
+        f.innerHTML = `
+            <label for="filter-pol-etiqueta"><i class="fa-solid fa-bookmark"></i> Etiqueta</label>
+            <select id="filter-pol-etiqueta" onchange="onPolizaFilterChange()">
+                <option value="TODAS">Todas</option>
+            </select>`;
+        efectivoField.insertAdjacentElement("beforebegin", f);
+    }
+
+    // 4) Premio mensual y etiquetas en la ventana de la póliza (antes de los adjuntos)
+    const adjBox = document.getElementById("pol-adjuntos-input")?.closest(".bien-box");
+    if (adjBox && !document.getElementById("pol-premios-box")) {
+        adjBox.insertAdjacentHTML("beforebegin", `
+            <div id="pol-premios-box" class="bien-box premios-box">
+                <h4><i class="fa-solid fa-money-bill-trend-up"></i> Premio mensual (historial de aumentos)</h4>
+                <p class="muted-text" style="margin-bottom:0.5rem;">Cargá cuánto paga y desde qué fecha. Ej: 08/12/26 → 35.000 y 08/01/27 → 47.000: Ordo calcula y marca el aumento.</p>
+                <div class="inline-form premio-add-row">
+                    <input type="date" id="pol-premio-fecha" title="Fecha desde la que rige el premio">
+                    <input type="text" id="pol-premio-monto" inputmode="decimal" placeholder="Monto (Ej: 35.000)"
+                        onkeydown="if(event.key==='Enter'){event.preventDefault(); agregarPremioPolizaTemp();}">
+                    <button type="button" class="btn-secondary btn-xs" onclick="agregarPremioPolizaTemp()"><i class="fa-solid fa-plus"></i> Agregar premio</button>
+                </div>
+                <div id="pol-premios-list" style="margin-top:0.55rem;"></div>
+            </div>
+            <div class="bien-box">
+                <h4><i class="fa-solid fa-bookmark"></i> Etiquetas de la póliza</h4>
+                <div id="pol-etiquetas-seleccionadas" class="etiquetas-chips-wrap"></div>
+                <div style="display:flex; gap:0.4rem; margin-top:0.45rem;">
+                    <input type="text" id="pol-nueva-etiqueta" class="inline-field-input" style="max-width:none; margin-top:0;" placeholder="Ej: Recotizar, Para ver, Pasar a otra compañía..."
+                        onkeydown="if(event.key==='Enter'){event.preventDefault(); agregarEtiquetaPolizaModal();}">
+                    <button type="button" class="btn-secondary btn-xs" onclick="agregarEtiquetaPolizaModal()"><i class="fa-solid fa-plus"></i> Agregar</button>
+                </div>
+                <div id="pol-etiquetas-existentes-bar" class="etiquetas-chips-wrap" style="margin-top:0.4rem;"></div>
+            </div>`);
+    }
+
+    // 5) Campanita: filtros Todo / Avisos / Actividad
+    const filtrosHtml = `
+        <div class="notif-filtros" role="tablist">
+            <button type="button" class="chip-btn active" data-notif-filtro="TODAS" onclick="setNotifFiltro('TODAS')">Todo</button>
+            <button type="button" class="chip-btn" data-notif-filtro="AVISOS" onclick="setNotifFiltro('AVISOS')"><i class="fa-solid fa-bell"></i> Avisos</button>
+            <button type="button" class="chip-btn" data-notif-filtro="ACTIVIDAD" onclick="setNotifFiltro('ACTIVIDAD')"><i class="fa-solid fa-clock-rotate-left"></i> Actividad</button>
+        </div>`;
+    const ddHeader = document.querySelector("#notif-dropdown .notif-dropdown-header");
+    if (ddHeader && !document.querySelector("#notif-dropdown .notif-filtros")) {
+        ddHeader.insertAdjacentHTML("afterend", filtrosHtml);
+    }
+    const modalNotif = document.getElementById("modal-notificaciones");
+    if (modalNotif && !modalNotif.querySelector(".notif-filtros")) {
+        const titulo = modalNotif.querySelector(".modal-header h3");
+        if (titulo) titulo.innerHTML = `<i class="fa-solid fa-bell"></i> Notificaciones y registro de actividad`;
+        const tableWrap = modalNotif.querySelector(".table-responsive");
+        if (tableWrap) {
+            tableWrap.insertAdjacentHTML("beforebegin", `
+                <div class="notif-modal-toolbar">
+                    ${filtrosHtml}
+                    <input type="text" id="notif-search" placeholder="Buscar (Ej: un asegurado, una póliza, «importó»...)" oninput="renderAllNotificationsModal()">
+                </div>`);
+        }
+    }
+})();
+
+// ---------- Estilos de las mejoras (en vez de styles.css) ----------
+(function agregarEstilosMejorasOrdo() {
+    if (document.getElementById("estilos-mejoras-ordo")) return;
+    const st = document.createElement("style");
+    st.id = "estilos-mejoras-ordo";
+    st.textContent = `
+/* ---- Pólizas: la fila de filtros suma "Etiqueta" ---- */
+@media (min-width: 961px) {
+    .polizas-filter-row { grid-template-columns: repeat(4, minmax(130px, 1fr)) auto auto; }
+}
+
+/* ---- Premio mensual ---- */
+.premio-add-row input[type="date"] { max-width: 170px; }
+.premio-add-row input[type="text"] { max-width: 190px; }
+.premios-list { display: flex; flex-direction: column; gap: 0.35rem; }
+.premio-row {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem 0.75rem;
+    padding: 0.42rem 0.65rem; background: var(--bg-card); border: 1px solid var(--border-color);
+    border-radius: 7px; font-size: 0.82rem;
+}
+.premio-row.is-actual { border-color: #93c5fd; box-shadow: inset 3px 0 0 var(--primary); }
+.premio-fecha { font-weight: 600; min-width: 5.6rem; color: var(--text-muted); }
+.premio-monto { font-weight: 700; min-width: 7rem; }
+.premio-var { display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.72rem; font-weight: 700; }
+.premio-var-sube { background: #fee2e2; color: #b91c1c; }
+.premio-var-baja { background: #dcfce7; color: #15803d; }
+.premio-var-igual, .premio-var-base { background: #f1f5f9; color: #475569; font-weight: 600; }
+.premio-actual-tag { font-size: 0.66rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--primary); }
+.premio-remove { margin-left: auto; background: transparent; color: var(--text-muted); width: 1.5rem; height: 1.5rem; padding: 0; font-size: 0.8rem; }
+.premio-remove:hover { background: #fee2e2; color: #b91c1c; }
+.premio-resumen { font-size: 0.8rem; margin-bottom: 0.45rem; padding: 0.4rem 0.6rem; border-radius: 7px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; }
+.premios-title { color: var(--primary); margin-bottom: 0.5rem; font-size: 0.9rem; }
+.premio-mini { margin-top: 0.3rem; font-size: 0.72rem; color: var(--text-muted); display: flex; align-items: center; gap: 0.3rem; flex-wrap: wrap; }
+.premio-var-mini { display: inline-flex; align-items: center; gap: 0.15rem; padding: 0 0.35rem; border-radius: 999px; font-weight: 700; font-size: 0.68rem; }
+
+/* ---- Etiquetas de póliza ---- */
+.etiqueta-chip.etiqueta-poliza { background: #f1f5f9; color: #334155; border-color: #cbd5e1; }
+.etiqueta-chip.etq-pol-recotizar { background: #ffedd5; color: #c2410c; border-color: #fed7aa; }
+.etiqueta-chip.etq-pol-ver { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
+#policies-tbody .etiquetas-chips-wrap .etiqueta-chip { font-size: 0.66rem; padding: 0.08rem 0.45rem; }
+.detalle-etiquetas-pol { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.45rem; font-size: 0.86rem; }
+.etiqueta-preset-btn.is-on { background: #dbeafe; border-style: solid; border-color: #93c5fd; color: #1e3a8a; font-weight: 600; }
+.etiqueta-preset-btn.is-on.etq-pol-recotizar { background: #ffedd5; color: #c2410c; border-color: #fdba74; }
+.etiqueta-preset-btn.is-on.etq-pol-ver { background: #e0f2fe; color: #0369a1; border-color: #7dd3fc; }
+
+/* ---- Campanita: filtros y registro de actividad ---- */
+.notif-filtros { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+#notif-dropdown .notif-filtros { padding: 0.45rem 0.85rem; border-bottom: 1px solid var(--border-color); }
+#notif-dropdown .chip-btn { font-size: 0.72rem; padding: 0.25rem 0.6rem; }
+.notif-item-icon { display: inline-flex; width: 1rem; justify-content: center; color: var(--primary); }
+.notif-dropdown-item.is-actividad .notif-item-icon { color: #64748b; }
+.notif-modal-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.7rem; }
+.notif-modal-toolbar input { flex: 1; min-width: 200px; max-width: 340px; padding: 0.45rem 0.7rem; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 0.84rem; font-family: inherit; background: #fff; color: var(--text-main); }
+.badge-actividad { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+.notif-row-unread td { background: #eff6ff; }
+
+/* ---- Soporte ---- */
+.sop-intro { font-size: 0.86rem; margin: -0.4rem 0 1rem; }
+.sop-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr); gap: 1rem; align-items: start; }
+.sop-datos { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.8rem; }
+.sop-dato { display: flex; flex-direction: column; padding: 0.5rem 0.8rem; background: var(--bg-main); border: 1px solid var(--border-color); border-radius: 8px; min-width: 160px; }
+.sop-cats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.6rem; margin-bottom: 0.9rem; }
+.sop-cat-card {
+    flex-direction: column; align-items: flex-start; gap: 0.2rem; text-align: left;
+    padding: 0.8rem 0.9rem; background: var(--bg-card); border: 1.5px solid var(--border-color);
+    border-radius: 10px; color: var(--text-main); font-weight: 400;
+}
+.sop-cat-card i { font-size: 1.1rem; color: var(--primary); margin-bottom: 0.2rem; }
+.sop-cat-card strong { font-size: 0.9rem; }
+.sop-cat-card span { font-size: 0.75rem; color: var(--text-muted); }
+.sop-cat-card:hover { border-color: #93c5fd; background: #f8fafc; }
+.sop-cat-card.active { border-color: var(--primary); background: #eff6ff; box-shadow: 0 0 0 3px rgba(15, 76, 129, 0.12); }
+.sop-footer { display: flex; justify-content: space-between; align-items: center; gap: 0.8rem; flex-wrap: wrap; padding-top: 0.75rem; border-top: 1px solid var(--border-color); }
+.sop-footer .muted-text { flex: 1; min-width: 200px; }
+.sop-resultado { text-align: center; padding: 1.6rem 1rem; }
+.sop-resultado h3 { color: var(--primary-dark); margin-bottom: 0.4rem; font-size: 1.2rem; }
+.sop-resultado p { margin-bottom: 0.45rem; font-size: 0.92rem; }
+.sop-ok-icon { font-size: 2.6rem; color: var(--secondary); margin-bottom: 0.4rem; }
+.sop-ok-icon.is-pend { color: var(--warning); }
+.sop-res-actions { display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap; margin-top: 0.9rem; }
+.sop-ticket-row { padding: 0.6rem 0.7rem; border: 1px solid var(--border-color); border-radius: 8px; margin-bottom: 0.5rem; background: var(--bg-card); }
+.sop-ticket-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; }
+.sop-ticket-cat { font-size: 0.8rem; font-weight: 700; color: var(--primary-dark); }
+.sop-ticket-msg { font-size: 0.8rem; margin-bottom: 0.25rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+@media (max-width: 960px) { .sop-layout { grid-template-columns: 1fr; } }
+@media (max-width: 720px) { .sop-cats { grid-template-columns: 1fr; } }
+
+/* ---- Modo oscuro ---- */
+html[data-theme="dark"] .premio-row.is-actual { border-color: #233851; }
+html[data-theme="dark"] .premio-var-sube { background: #3b1518; color: #fca5a5; }
+html[data-theme="dark"] .premio-var-baja { background: #12301f; color: #86efac; }
+html[data-theme="dark"] .premio-var-igual, html[data-theme="dark"] .premio-var-base { background: #1a222d; color: #b6c0ce; }
+html[data-theme="dark"] .premio-actual-tag, html[data-theme="dark"] .premios-title { color: #8fbbef; }
+html[data-theme="dark"] .premio-remove:hover { background: #3b1518; color: #fca5a5; }
+html[data-theme="dark"] .premio-resumen { background: #0f2238; color: #bcd7f5; border-color: #1d3a5c; }
+html[data-theme="dark"] .etiqueta-chip.etiqueta-poliza { background: #1a222d; color: #c0cbd9; border-color: #263342; }
+html[data-theme="dark"] .etiqueta-chip.etq-pol-recotizar { background: #3d2310; color: #fdba74; border-color: #5a3416; }
+html[data-theme="dark"] .etiqueta-chip.etq-pol-ver { background: #14222c; color: #94d3f6; border-color: #1e3846; }
+html[data-theme="dark"] .etiqueta-preset-btn.is-on { background: #111a26; border-color: #233851; color: #a9cdf5; }
+html[data-theme="dark"] .etiqueta-preset-btn.is-on.etq-pol-recotizar { background: #3d2310; color: #fdba74; border-color: #5a3416; }
+html[data-theme="dark"] .etiqueta-preset-btn.is-on.etq-pol-ver { background: #14222c; color: #94d3f6; border-color: #1e3846; }
+html[data-theme="dark"] .notif-item-icon { color: #8fbbef; }
+html[data-theme="dark"] .notif-modal-toolbar input { background: #11161c; border-color: #263342; }
+html[data-theme="dark"] .badge-actividad { background: #1a222d; color: #c0cbd9; border-color: #263342; }
+html[data-theme="dark"] .notif-row-unread td { background: #111a26; }
+html[data-theme="dark"] .sop-cat-card:hover { background: #111a22; border-color: #233851; }
+html[data-theme="dark"] .sop-cat-card.active { background: #111a26; border-color: var(--primary); }
+html[data-theme="dark"] .sop-cat-card i { color: #8fbbef; }
+html[data-theme="dark"] .sop-resultado h3, html[data-theme="dark"] .sop-ticket-cat { color: #a9cdf5; }
+`;
+    document.head.appendChild(st);
+})();
 
 // ==========================================
 // 7B. INICIO: RECORDATORIOS Y PEDIDOS A COMPAÑÍAS
@@ -8051,6 +9029,7 @@ function saveInlineProfileField(field) {
         profile.mail = inputEl.value.trim();
     }
     DB.savePasProfile(profile);
+    registrarActividad("PERFIL", `Se actualizó ${field === "mail" ? "el mail profesional" : "la matrícula"} del perfil.`);
     toggleInlineProfileField(field, false);
     renderPerfilView();
 }
